@@ -29,7 +29,7 @@ public sealed class GrapheneWaitTimeoutHandledExecutionEvent : IGrapheneExecutio
 
 public sealed class GrapheneExecutionCompletedExecutionEvent : IGrapheneExecutionEvent {}
 
-public sealed class GrapheneExecutionFailedExecutionEvent : IGrapheneExecutionEvent
+public sealed class GrapheneExecutionFailedUnexpectedlyExecutionEvent : IGrapheneExecutionEvent
 {
     public string FailureMessage { get; set; } = null!;
 }
