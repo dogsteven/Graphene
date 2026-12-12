@@ -2,9 +2,9 @@ using Graphene.Core.Execution.Primitives;
 
 namespace Graphene.Core.Execution.Messages;
 
-public interface IGrapheneExecutionEvent {}
+public interface IExecutionEvent {}
 
-public sealed class GrapheneActionInvokedExecutionEvent : IGrapheneExecutionEvent
+public sealed class ActionInvokedExecutionEvent : IExecutionEvent
 {
     public string ActionName { get; set; } = null!;
     
@@ -13,28 +13,28 @@ public sealed class GrapheneActionInvokedExecutionEvent : IGrapheneExecutionEven
     public bool IsFailed { get; set; }
 }
 
-public sealed class GrapheneWaitingBeganExecutionEvent : IGrapheneExecutionEvent {}
+public sealed class WaitingBeganExecutionEvent : IExecutionEvent {}
 
-public sealed class GrapheneSignalHandledExecutionEvent : IGrapheneExecutionEvent
+public sealed class SignalHandledExecutionEvent : IExecutionEvent
 {
     public string Channel { get; set; } = null!;
 
     public IWireValue Payload { get; set; } = null!;
 }
 
-public sealed class GrapheneWaitTimeoutHandledExecutionEvent : IGrapheneExecutionEvent
+public sealed class WaitTimeoutHandledExecutionEvent : IExecutionEvent
 {
     public int Progression { get; set; }
 }
 
-public sealed class GrapheneExecutionCompletedExecutionEvent : IGrapheneExecutionEvent {}
+public sealed class ExecutionCompletedExecutionEvent : IExecutionEvent {}
 
-public sealed class GrapheneExecutionFailedUnexpectedlyExecutionEvent : IGrapheneExecutionEvent
+public sealed class ExecutionFailedUnexpectedlyExecutionEvent : IExecutionEvent
 {
     public string FailureMessage { get; set; } = null!;
 }
 
-public sealed class GrapheneExecutionFailedByActionInvocationExecutionEvent : IGrapheneExecutionEvent
+public sealed class ExecutionFailedByActionInvocationExecutionEvent : IExecutionEvent
 {
     public string ActionName { get; set; } = null!;
     

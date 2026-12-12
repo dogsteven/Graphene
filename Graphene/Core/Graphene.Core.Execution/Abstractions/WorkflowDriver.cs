@@ -2,63 +2,57 @@ using Graphene.Core.Execution.Primitives;
 
 namespace Graphene.Core.Execution.Abstractions;
 
-public interface IGrapheneWorkflowDriver
+public interface IWorkflowDriver
 {
-    Task<GrapheneWorkflowDriverAdvancement> AdvanceAsync(IWireValue outcome, bool isFailed);
-    Task InvokeSignalHandlerAsync(string channel, IWireValue payload);
-    Task<bool> EvaluateWaitConditionAsync();
-    Task<IWireValue> GetResultAsync();
+    Task<WorkflowDriverAdvancement> Advance(IWireValue outcome, bool isFailed);
+    Task InvokeSignalHandler(string channel, IWireValue payload);
+    Task<bool> EvaluateWaitCondition();
+    Task<IWireValue> GetResult();
 
-    Task InterruptAsync();
+    Task ShutDown();
 }
 
-public readonly struct GrapheneWorkflowDriverAdvancement
+public readonly struct WorkflowDriverAdvancement
 {
     public readonly AdvancementType Type;
     
-    public readonly IGrapheneDriverCommand Command;
+    public readonly IDriverCommand Command;
 
     public readonly Exception Failure;
 
-    private GrapheneWorkflowDriverAdvancement(AdvancementType type, IGrapheneDriverCommand command, Exception failure)
+    private WorkflowDriverAdvancement(AdvancementType type, IDriverCommand command, Exception failure)
     {
         Type = type;
         Command = command;
         Failure = failure;
     }
 
-    public static GrapheneWorkflowDriverAdvancement Progressed(IGrapheneDriverCommand command)
+    public static WorkflowDriverAdvancement Progressed(IDriverCommand command)
     {
-        return new GrapheneWorkflowDriverAdvancement(AdvancementType.Progressed, command, null!);
+        return new WorkflowDriverAdvancement(AdvancementType.Progressed, command, null!);
     }
 
-    public static GrapheneWorkflowDriverAdvancement Completed()
+    public static WorkflowDriverAdvancement Completed()
     {
-        return new GrapheneWorkflowDriverAdvancement(AdvancementType.Completed, null!, null!);
+        return new WorkflowDriverAdvancement(AdvancementType.Completed, null!, null!);
     }
 
-    public static GrapheneWorkflowDriverAdvancement Failed(Exception failure)
+    public static WorkflowDriverAdvancement Failed(Exception failure)
     {
-        return new GrapheneWorkflowDriverAdvancement(AdvancementType.Failed, null!, failure);
-    }
-
-    public static GrapheneWorkflowDriverAdvancement Interrupted()
-    {
-        return new GrapheneWorkflowDriverAdvancement(AdvancementType.Interrupted, null!, null!);
+        return new WorkflowDriverAdvancement(AdvancementType.Failed, null!, failure);
     }
     
     public enum AdvancementType
     {
         Progressed,
         Completed,
-        Failed,
-        Interrupted
+        Failed
     }
 }
     
-public interface IGrapheneDriverCommand {}
+public interface IDriverCommand {}
 
-public sealed class GrapheneInvokeActionDriverCommand : IGrapheneDriverCommand
+public sealed class InvokeActionDriverCommand : IDriverCommand
 {
     public string ActionName { get; set; } = null!;
 
@@ -67,7 +61,7 @@ public sealed class GrapheneInvokeActionDriverCommand : IGrapheneDriverCommand
     public bool ShouldPropagateFailure { get; set; }
 }
 
-public sealed class GrapheneWaitDriverCommand : IGrapheneDriverCommand
+public sealed class WaitDriverCommand : IDriverCommand
 {
     public double? TimeoutInSeconds { get; set; } = null!;
 }

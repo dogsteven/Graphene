@@ -2,9 +2,9 @@ using Graphene.Core.Execution.Primitives;
 
 namespace Graphene.Core.Execution.Abstractions;
 
-public interface IGrapheneExecutionEnvironment
+public interface IExecutionEnvironment
 {
-    Task<IEitherValue<IWireValue, IWireValue>> InvokeActionAsync(string actionName, IWireValue payload);
+    Task<IEitherValue<IWireValue, IWireValue>> InvokeAction(string actionName, IWireValue payload);
         
-    Task RegisterWaitTimeoutAsync(Guid instanceId, int progression, double timeoutInSeconds);
+    Task RegisterWaitTimeout(Guid instanceId, int progression, double timeoutInSeconds);
 }
