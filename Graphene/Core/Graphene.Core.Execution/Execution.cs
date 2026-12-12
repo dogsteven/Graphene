@@ -316,12 +316,12 @@ public sealed class WorkflowExecutionContext
     {
         if (!_isValid)
         {
-            throw new InvalidOperationException();
+            throw new InvalidOperationException("The execution is not valid.");
         }
         
         if (!_isReady)
         {
-            throw new InvalidOperationException();
+            throw new InvalidOperationException("The execution is not ready.");
         }
 
         if (IsTerminated)
@@ -441,10 +441,71 @@ public sealed class WorkflowExecutionContext
                 break;
             
             default:
+                _isValid = false;
                 throw new InvalidOperationException(); 
         }
 
         return ExecutionAdvancement.Progressible;
+    }
+
+    #endregion
+
+    #region Notification
+
+    public async Task HandleNotifications(IEnumerable<INotification> notifications)
+    {
+        if (!_isValid)
+        {
+            throw new InvalidOperationException("The execution is not valid.");
+        }
+        
+        if (!_isReady)
+        {
+            throw new InvalidOperationException("The execution is not ready.");
+        }
+
+        foreach (var notification in notifications)
+        {
+            switch (notification)
+            {
+                case SignalNotification signal:
+                    await _driver.InvokeSignalHandler(signal.Channel, signal.Payload);
+                    
+                    if (IsWaiting && await _driver.EvaluateWaitCondition())
+                    {
+                        CompleteCurrentCommand(BooleanWireValue.True, false);
+                        
+                        IsWaiting = false;
+                    }
+                    
+                    _pendingExecutionEvents.Add(new SignalHandledExecutionEvent
+                    {
+                        Channel = signal.Channel,
+                        Payload = signal.Payload
+                    });
+                    
+                    break;
+                
+                case WaitTimeoutNotification waitTimeout:
+                    if (IsWaiting && _progression == waitTimeout.Progression)
+                    {
+                        CompleteCurrentCommand(BooleanWireValue.False, false);
+                        
+                        IsWaiting = false;
+                    }
+                    
+                    _pendingExecutionEvents.Add(new WaitTimeoutHandledExecutionEvent
+                    {
+                        Progression = waitTimeout.Progression
+                    });
+                    
+                    break;
+                
+                default:
+                    _isValid = false;
+                    throw new InvalidOperationException();
+            }
+        }
     }
 
     #endregion
