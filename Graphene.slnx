@@ -1,0 +1,13 @@
+<Solution>
+  <Folder Name="/Graphene/Core/">
+  </Folder>
+
+  <Folder Name="/Graphene/SDK/">
+  </Folder>
+
+  <Folder Name="/Graphene/Storage/">
+  </Folder>
+
+  <Folder Name="/Graphene/Scripting/">
+  </Folder>
+</Solution>
