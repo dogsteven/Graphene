@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/Graphene/Core/">
+    <Project Path="Graphene/Core/Graphene.Core.Execution/Graphene.Core.Execution.csproj" />
   </Folder>
 
   <Folder Name="/Graphene/SDK/">

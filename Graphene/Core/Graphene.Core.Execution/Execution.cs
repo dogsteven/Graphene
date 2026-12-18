@@ -1,0 +1,790 @@
+using Graphene.Core.Execution.Abstractions;
+using Graphene.Core.Execution.Exceptions;
+using Graphene.Core.Execution.Messages;
+using Crc32 = System.IO.Hashing.Crc32;
+
+namespace Graphene.Core.Execution;
+
+public sealed class WorkflowExecutionContext
+{
+    public readonly Guid InstanceId;
+    public readonly Guid? ParentId;
+    
+    private readonly IValueSerializer _valueSerializer;
+    
+    /// <summary>
+    /// The execution environment providing side effect related services.
+    /// </summary>
+    private readonly IExecutionEnvironment _environment;
+
+    /// <summary>
+    /// The execution context is active or not.
+    /// </summary>
+    private bool _isActive;
+    private readonly CancellationTokenSource _shutdownTokenSource;
+    private readonly SemaphoreSlim _semaphore;
+    
+    /// <summary>
+    /// The execution context is valid or not.
+    /// </summary>
+    private bool _isValid;
+    
+    /// <summary>
+    /// The execution context is ready for advancement or signal handling or not.
+    /// </summary>
+    private bool _isReady;
+
+    /// <summary>
+    /// Workflow driver controlled by the execution context.
+    /// </summary>
+    private readonly IWorkflowDriver _driver;
+
+    /// <summary>
+    /// The execution context is waiting for some condition or not.
+    /// </summary>
+    private bool _isWaiting;
+
+    /// <summary>
+    /// The execution context is terminated or not.
+    /// </summary>
+    private bool _isTerminated;
+
+    /// <summary>
+    /// The execution context is successfully terminated or not, only meaningful when it is terminated.
+    /// </summary>
+    private bool _isSuccessfullyTerminated;
+    public byte[]? Result { get; private set; }
+    public byte[]? Failure { get; private set; }
+    
+    /// <summary>
+    /// The main orchestration advancement progression.
+    /// </summary>
+    private int _progression;
+    
+    /// <summary>
+    /// The outcome for the previously executed command.
+    /// </summary>
+    private byte[] _previousOutcome;
+    
+    /// <summary>
+    /// The current active command.
+    /// </summary>
+    private IDriverCommand? _currentCommand;
+    
+    /// <summary>
+    /// Current pending execution events.
+    /// </summary>
+    private readonly List<IExecutionEvent> _pendingExecutionEvents;
+    public IReadOnlyList<IExecutionEvent> PendingExecutionEvents => _pendingExecutionEvents;
+
+    public WorkflowExecutionContext(
+        Guid instanceId,
+        Guid? parentId,
+        IValueSerializer valueSerializer,
+        IWorkflowDriver driver,
+        IExecutionEnvironment environment)
+    {
+        InstanceId = instanceId;
+        ParentId = parentId;
+        
+        _valueSerializer = valueSerializer;
+        _environment = environment;
+
+        _isActive = true;
+        _shutdownTokenSource = new CancellationTokenSource();
+        _semaphore =  new SemaphoreSlim(1, 1);
+        
+        _isValid = true;
+
+        _isReady = false;
+        
+        _driver = driver;
+        
+        _isWaiting = false;
+        
+        _isTerminated = false;
+        
+        _isSuccessfullyTerminated = false;
+        Result = null;
+        Failure = null;
+
+        _progression = 0;
+        _previousOutcome = null!;
+        _currentCommand = null;
+
+        _pendingExecutionEvents = [];
+    }
+
+    #region Replay
+
+    public async Task ReplaySegment(IEnumerable<IExecutionEvent> executionEvents)
+    {
+        if (!_isActive)
+        {
+            throw new ExecutionShutdownException();
+        }
+        
+        if (!_isValid)
+        {
+            throw new InvalidOperationException("The execution is not valid.");
+        }
+        
+        if (_isReady)
+        {
+            throw new InvalidOperationException("The execution has already been replayed.");
+        }
+        
+        foreach (var executionEvent in executionEvents)
+        {
+            await SerializeDriverAccess(async () =>
+            {
+                if (_isTerminated)
+                {
+                    _isValid = false;
+                    throw new ExecutionDriftException(InstanceId, _progression, "The execution was terminated.");
+                }
+
+                switch (executionEvent)
+                {
+                    case ActionInvokedExecutionEvent actionInvoked:
+                        await ReplayActionInvoked(actionInvoked);
+                        break;
+                    
+                    case WaitExecutedExecutionEvent waitExecuted:
+                        await ReplayWaitExecuted(waitExecuted);
+                        break;
+                    
+                    case SignalHandledExecutionEvent signalHandled:
+                        await ReplaySignalHandled(signalHandled);
+                        break;
+                    
+                    case WaitTimeoutHandledExecutionEvent waitTimeoutHandled:
+                        ReplayWaitTimeoutHandled(waitTimeoutHandled);
+                        break;
+                    
+                    case ExecutionCompletedExecutionEvent _:
+                        await ReplayExecutionCompleted();
+                        break;
+                    
+                    case ExecutionFailedExecutionEvent executionFailedUnexpectedly:
+                        await ReplayExecutionFailed(executionFailedUnexpectedly);
+                        break;
+                    
+                    default:
+                        _isValid = false;
+                        throw new InvalidOperationException();
+                }
+            });
+        }
+    }
+
+    public void CompleteReplay()
+    {
+        if (!_isActive)
+        {
+            throw new ExecutionShutdownException();
+        }
+        
+        if (!_isValid)
+        {
+            throw new InvalidOperationException("The execution is not valid.");
+        }
+        
+        if (_isReady)
+        {
+            throw new InvalidOperationException("The execution has already been replayed.");
+        }
+
+        _isReady = true;
+    }
+
+    public async Task Replay(IEnumerable<IExecutionEvent> executionEvents)
+    {
+        await ReplaySegment(executionEvents);
+        CompleteReplay();
+    }
+
+    private async Task ReplayActionInvoked(ActionInvokedExecutionEvent actionInvoked)
+    {
+        if (_isWaiting)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
+        }
+
+        var advancement = await _driver.Advance(_previousOutcome);
+
+        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Progressed)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was terminated.");
+        }
+
+        _currentCommand = advancement.Command;
+
+        if (_currentCommand is not InvokeActionDriverCommand invokeAction)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The command was not invoke action.");
+        }
+        
+        if (invokeAction.ActionName != actionInvoked.ActionName)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "Action's name mismatches.");
+        }
+
+        if (Crc32.HashToUInt32(invokeAction.Payload) != actionInvoked.Checksum)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The checksum mismatch.");
+        }
+        
+        CompleteCurrentCommand(actionInvoked.Outcome);
+    }
+
+    private async Task ReplayWaitExecuted(WaitExecutedExecutionEvent waitExecuted)
+    {
+        if (_isWaiting)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
+        }
+        
+        var advancement = await _driver.Advance(_previousOutcome);
+
+        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Progressed)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was terminated.");
+        }
+        
+        _currentCommand = advancement.Command;
+        
+        if (_currentCommand is not WaitDriverCommand wait)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The command was not wait.");
+        }
+
+        wait.TimeoutInSeconds = Coerce(wait.TimeoutInSeconds);
+        waitExecuted.TimeoutInSeconds = Coerce(waitExecuted.TimeoutInSeconds);
+
+        if (wait.TimeoutInSeconds != null && waitExecuted.TimeoutInSeconds == null || wait.TimeoutInSeconds == null && waitExecuted.TimeoutInSeconds != null)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The wait timeouts mismatch.");
+        }
+
+        if (wait.TimeoutInSeconds != null && waitExecuted.TimeoutInSeconds != null)
+        {
+            if (Math.Abs(wait.TimeoutInSeconds.Value - waitExecuted.TimeoutInSeconds.Value) >= 1e-6)
+            {
+                _isValid = false;
+                throw new ExecutionDriftException(InstanceId, _progression, "The wait timeouts mismatch.");
+            }
+        }
+
+        var waitCondition = await _driver.EvaluateWaitCondition();
+
+        if (waitExecuted.DidWait && !waitCondition)
+        {
+            _isWaiting = true;
+        }
+        else if (!waitExecuted.DidWait && waitCondition)
+        {
+            CompleteCurrentCommand(_valueSerializer.Serialize(true));
+        }
+        else
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "Wait conditions mismatch.");
+        }
+    }
+
+    private async Task ReplaySignalHandled(SignalHandledExecutionEvent signalHandled)
+    {   
+        await _driver.InvokeSignalHandler(signalHandled.Channel, signalHandled.Payload);
+
+        if (_isWaiting && await _driver.EvaluateWaitCondition())
+        {
+            CompleteCurrentCommand(_valueSerializer.Serialize(true));
+            
+            _isWaiting = false;
+        }
+    }
+
+    private void ReplayWaitTimeoutHandled(WaitTimeoutHandledExecutionEvent waitTimeoutHandled)
+    {
+        if (_isWaiting && waitTimeoutHandled.Progression == _progression)
+        {
+            CompleteCurrentCommand(_valueSerializer.Serialize(false));
+            
+            _isWaiting = false;
+        }
+    }
+
+    private async Task ReplayExecutionCompleted()
+    {
+        if (_isWaiting)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
+        }
+        
+        var advancement = await _driver.Advance(_previousOutcome);
+
+        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Completed)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was not completed.");
+        }
+
+        _isTerminated = true;
+        _isSuccessfullyTerminated = true;
+        Result = await _driver.RetrieveResult();
+    }
+
+    private async Task ReplayExecutionFailed(ExecutionFailedExecutionEvent executionFailed)
+    {
+        if (_isWaiting)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
+        }
+        
+        var advancement = await _driver.Advance(_previousOutcome);
+
+        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Failed)
+        {
+            _isValid = false;
+            throw new ExecutionDriftException(InstanceId, _progression, "The execution was not failed unexpectedly.");
+        }
+        
+        _isTerminated = true;
+        _isSuccessfullyTerminated = false;
+        Failure = executionFailed.FailureMessage;
+    }
+    
+    #endregion
+
+    #region Advance
+
+    public async Task<ExecutionAdvancement> Advance(int maximumNumberOfAdvancements)
+    {
+        if (maximumNumberOfAdvancements <= 0)
+        {
+            throw new ArgumentOutOfRangeException(nameof(maximumNumberOfAdvancements), "The maximumNumberOfAdvancements must be greater than zero.");
+        }
+        
+        if (!_isActive)
+        {
+            throw new ExecutionShutdownException();
+        }
+        
+        if (!_isValid)
+        {
+            throw new InvalidOperationException("The execution is not valid.");
+        }
+        
+        if (!_isReady)
+        {
+            throw new InvalidOperationException("The execution is not ready.");
+        }
+
+        if (_isTerminated)
+        {
+            return _isSuccessfullyTerminated ? ExecutionAdvancement.Completed(0) : ExecutionAdvancement.Failed(0);
+        }
+        
+        var numberOfSuccessAdvancements = 0;
+        var baseline = _pendingExecutionEvents.Count;
+
+        while (numberOfSuccessAdvancements < maximumNumberOfAdvancements)
+        {
+            var (status, transientFailure) = await AdvanceOne();
+
+            numberOfSuccessAdvancements = _pendingExecutionEvents.Count - baseline;
+
+            switch (status)
+            {
+                case ExecutionAdvancementStatus.Progressible:
+                    break;
+                
+                case ExecutionAdvancementStatus.Waiting:
+                    return ExecutionAdvancement.Waiting(numberOfSuccessAdvancements);
+                
+                case ExecutionAdvancementStatus.Completed:
+                    return ExecutionAdvancement.Completed(numberOfSuccessAdvancements);
+                
+                case ExecutionAdvancementStatus.Failed:
+                    return ExecutionAdvancement.Failed(numberOfSuccessAdvancements);
+                
+                case ExecutionAdvancementStatus.TransientlyFailed:
+                    return ExecutionAdvancement.TransientlyFailed(numberOfSuccessAdvancements, transientFailure!);
+            }
+        }
+        
+        return ExecutionAdvancement.Progressible(numberOfSuccessAdvancements);
+    }
+
+    private async Task<(ExecutionAdvancementStatus Status, byte[]? TransientFailure)> AdvanceOne()
+    {
+        if (_isWaiting)
+        {
+            return (ExecutionAdvancementStatus.Waiting, null);
+        }
+
+        if (_currentCommand == null)
+        {
+            var advancement = await SerializeDriverAccess(() => _driver.Advance(_previousOutcome));
+
+            switch (advancement.Status)
+            {
+                case WorkflowDriverAdvancement.AdvancementStatus.Progressed:
+                    _currentCommand = advancement.Command;
+                    break;
+                
+                case WorkflowDriverAdvancement.AdvancementStatus.Completed:
+                    _isTerminated = true;
+                    _isSuccessfullyTerminated = true;
+                    Result = await SerializeDriverAccess(() => _driver.RetrieveResult());
+                
+                    _pendingExecutionEvents.Add(new ExecutionCompletedExecutionEvent());
+                    
+                    return (ExecutionAdvancementStatus.Completed, null);
+                
+                case WorkflowDriverAdvancement.AdvancementStatus.Failed:
+                    var failureMessage = advancement.Failure.Message;
+                    
+                    _isTerminated = true;
+                    _isSuccessfullyTerminated = false;
+                    Failure = _valueSerializer.Serialize(failureMessage);
+                    
+                    _pendingExecutionEvents.Add(new ExecutionFailedExecutionEvent
+                    {
+                        FailureMessage = Failure
+                    });
+                    
+                    return (ExecutionAdvancementStatus.Failed, null);
+                
+                default:
+                    _isValid = false;
+                    throw new InvalidOperationException();
+            }
+        }
+        
+        switch (_currentCommand)
+        {
+            case InvokeActionDriverCommand invokeAction:
+                var actionName = invokeAction.ActionName;
+                var payload = invokeAction.Payload;
+                
+                ActionInvocationResult result;
+
+                try
+                {
+                    result = await _environment.InvokeAction(actionName, payload, _shutdownTokenSource.Token);
+                }
+                catch (OperationCanceledException operationCanceledException) when (operationCanceledException.CancellationToken == _shutdownTokenSource.Token)
+                {
+                    throw new ExecutionShutdownException();
+                }
+
+                if (!result.IsSuccessful)
+                {
+                    return (ExecutionAdvancementStatus.TransientlyFailed, result.Payload);
+                }
+                
+                CompleteCurrentCommand(result.Payload);
+                    
+                _pendingExecutionEvents.Add(new ActionInvokedExecutionEvent
+                {
+                    ActionName = actionName,
+                    Outcome = result.Payload,
+                    Checksum = Crc32.HashToUInt32(invokeAction.Payload)
+                });
+                
+                break;
+            
+            case WaitDriverCommand wait:
+                wait.TimeoutInSeconds = Coerce(wait.TimeoutInSeconds);
+
+                if (!await SerializeDriverAccess(() => _driver.EvaluateWaitCondition()))
+                {
+                    if (wait.TimeoutInSeconds.HasValue)
+                    {
+                        bool registrationSuccessful;
+                        
+                        try
+                        {
+                            registrationSuccessful = await _environment.RegisterWaitTimeout(InstanceId, _progression, wait.TimeoutInSeconds.Value, _shutdownTokenSource.Token);
+                        }
+                        catch (OperationCanceledException operationCanceledException) when (operationCanceledException.CancellationToken == _shutdownTokenSource.Token)
+                        {
+                            throw new ExecutionShutdownException();
+                        }
+
+                        if (!registrationSuccessful)
+                        {
+                            return (ExecutionAdvancementStatus.TransientlyFailed, _valueSerializer.Serialize("Couldn't register wait timeout at the moment."));
+                        }
+                    }
+                    
+                    _isWaiting = true;
+                }
+                else
+                {
+                    CompleteCurrentCommand(_valueSerializer.Serialize(true));
+                }
+                
+                _pendingExecutionEvents.Add(new WaitExecutedExecutionEvent
+                {
+                    DidWait = _isWaiting,
+                    TimeoutInSeconds = wait.TimeoutInSeconds
+                });
+
+                if (_isWaiting)
+                {
+                    return (ExecutionAdvancementStatus.Waiting, null);
+                }
+                
+                break;
+            
+            default:
+                _isValid = false;
+                throw new InvalidOperationException(); 
+        }
+
+        return (ExecutionAdvancementStatus.Progressible, null);
+    }
+
+    #endregion
+
+    #region Notification
+
+    public async Task<bool> HandleNotifications(IEnumerable<INotification> notifications)
+    {
+        if (!_isActive)
+        {
+            throw new ExecutionShutdownException();
+        }
+        
+        if (!_isValid)
+        {
+            throw new InvalidOperationException("The execution is not valid.");
+        }
+        
+        if (!_isReady)
+        {
+            throw new InvalidOperationException("The execution is not ready.");
+        }
+        
+        if (_isTerminated)
+        {
+            throw new InvalidOperationException("The execution is terminated.");
+        }
+
+        foreach (var notification in notifications)
+        {
+            try
+            {
+                await _semaphore.WaitAsync();
+
+                if (!_isActive)
+                {
+                    throw new ExecutionShutdownException();
+                }
+
+                await HandleNotification(notification);
+            }
+            finally
+            {
+                _semaphore.Release();
+            }
+        }
+
+        return true;
+    }
+    
+    private async Task HandleNotification(INotification notification)
+    {
+        switch (notification)
+        {
+            case SignalNotification signal:
+                await _driver.InvokeSignalHandler(signal.Channel, signal.Payload);
+                    
+                if (_isWaiting && await _driver.EvaluateWaitCondition())
+                {
+                    CompleteCurrentCommand(_valueSerializer.Serialize(true));
+                        
+                    _isWaiting = false;
+                }
+                    
+                _pendingExecutionEvents.Add(new SignalHandledExecutionEvent
+                {
+                    Channel = signal.Channel,
+                    Payload = signal.Payload
+                });
+                    
+                break;
+                
+            case WaitTimeoutNotification waitTimeout:
+                if (_isWaiting && _progression == waitTimeout.Progression)
+                {
+                    CompleteCurrentCommand(_valueSerializer.Serialize(false));
+                    
+                    _isWaiting = false;
+                }
+                    
+                _pendingExecutionEvents.Add(new WaitTimeoutHandledExecutionEvent
+                {
+                    Progression = waitTimeout.Progression
+                });
+                    
+                break;
+                
+            default:
+                _isValid = false;
+                throw new InvalidOperationException();
+        }
+    }
+
+    #endregion
+    
+    private void CompleteCurrentCommand(byte[] outcome)
+    {
+        _previousOutcome = outcome;
+        _currentCommand = null;
+        ++_progression;
+    }
+
+    private async Task SerializeDriverAccess(Func<Task> transaction)
+    {
+        try
+        {
+            await _semaphore.WaitAsync();
+
+            if (!_isActive)
+            {
+                throw new ExecutionShutdownException();
+            }
+
+            await transaction();
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    private async Task<TValue> SerializeDriverAccess<TValue>(Func<Task<TValue>> transaction)
+    {
+        try
+        {
+            await _semaphore.WaitAsync();
+
+            if (!_isActive)
+            {
+                throw new ExecutionShutdownException();
+            }
+
+            return await transaction();
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+    }
+
+    private static double? Coerce(double? value)
+    {
+        if (value.HasValue && (double.IsNaN(value.Value) || double.IsInfinity(value.Value)))
+        {
+            value = null;
+        }
+
+        return value;
+    }
+
+    #region Utilities
+
+    public async Task Shutdown()
+    {
+        try
+        {
+            await _semaphore.WaitAsync();
+
+            if (!_isActive)
+            {
+                return;
+            }
+
+            _isActive = false;
+        }
+        finally
+        {
+            _semaphore.Release();
+        }
+
+        await _shutdownTokenSource.CancelAsync();
+        await _driver.Shutdown();
+    }
+
+    public void ClearPendingExecutionEvents()
+    {
+        _pendingExecutionEvents.Clear();
+    }
+
+    #endregion
+}
+
+public readonly struct ExecutionAdvancement
+{
+    public readonly ExecutionAdvancementStatus Status;
+
+    public readonly int NumberOfSuccessAdvancements;
+    
+    public readonly byte[]? TransientFailure;
+
+    private ExecutionAdvancement(ExecutionAdvancementStatus status, int numberOfSuccessAdvancements, byte[]? transientFailure)
+    {
+        Status = status;
+        NumberOfSuccessAdvancements = numberOfSuccessAdvancements;
+        TransientFailure = transientFailure;
+    }
+
+    public static ExecutionAdvancement Progressible(int numberOfSuccessAdvancements)
+    {
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Progressible, numberOfSuccessAdvancements, null);
+    }
+    
+    public static ExecutionAdvancement Waiting(int numberOfSuccessAdvancements)
+    {
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Waiting, numberOfSuccessAdvancements, null);
+    }
+
+    public static ExecutionAdvancement Completed(int numberOfSuccessAdvancements)
+    {
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Completed, numberOfSuccessAdvancements, null);
+    }
+    
+    public static ExecutionAdvancement Failed(int numberOfSuccessAdvancements)
+    {
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Failed, numberOfSuccessAdvancements, null);
+    }
+    
+    public static ExecutionAdvancement TransientlyFailed(int numberOfSuccessAdvancements, byte[] transientFailure)
+    {
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.TransientlyFailed, numberOfSuccessAdvancements, transientFailure);
+    }
+}
+
+public enum ExecutionAdvancementStatus
+{
+    Progressible,
+    Waiting,
+    Completed,
+    Failed,
+    TransientlyFailed
+}
