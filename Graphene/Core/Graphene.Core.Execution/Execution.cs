@@ -20,19 +20,19 @@ public sealed class WorkflowExecutionContext
     /// <summary>
     /// The execution context is active or not.
     /// </summary>
-    private bool _isActive;
+    public bool IsActive { get; private set; }
     private readonly CancellationTokenSource _shutdownTokenSource;
     private readonly SemaphoreSlim _semaphore;
     
     /// <summary>
     /// The execution context is valid or not.
     /// </summary>
-    private bool _isValid;
+    public bool IsValid { get; private set; }
     
     /// <summary>
     /// The execution context is ready for advancement or signal handling or not.
     /// </summary>
-    private bool _isReady;
+    public bool IsReady { get; private set; }
 
     /// <summary>
     /// Workflow driver controlled by the execution context.
@@ -42,17 +42,18 @@ public sealed class WorkflowExecutionContext
     /// <summary>
     /// The execution context is waiting for some condition or not.
     /// </summary>
-    private bool _isWaiting;
+    public bool IsWaiting { get; private set; }
+    
 
     /// <summary>
     /// The execution context is terminated or not.
     /// </summary>
-    private bool _isTerminated;
+    public bool IsTerminated { get; private set; }
 
     /// <summary>
     /// The execution context is successfully terminated or not, only meaningful when it is terminated.
     /// </summary>
-    private bool _isSuccessfullyTerminated;
+    public bool IsSuccessfullyTerminated { get; private set; }
     public byte[]? Result { get; private set; }
     public byte[]? Failure { get; private set; }
     
@@ -90,21 +91,21 @@ public sealed class WorkflowExecutionContext
         _valueSerializer = valueSerializer;
         _environment = environment;
 
-        _isActive = true;
+        IsActive = true;
         _shutdownTokenSource = new CancellationTokenSource();
         _semaphore =  new SemaphoreSlim(1, 1);
         
-        _isValid = true;
+        IsValid = true;
 
-        _isReady = false;
+        IsReady = false;
         
         _driver = driver;
         
-        _isWaiting = false;
+        IsWaiting = false;
         
-        _isTerminated = false;
+        IsTerminated = false;
         
-        _isSuccessfullyTerminated = false;
+        IsSuccessfullyTerminated = false;
         Result = null;
         Failure = null;
 
@@ -119,17 +120,17 @@ public sealed class WorkflowExecutionContext
 
     public async Task ReplaySegment(IEnumerable<IExecutionEvent> executionEvents)
     {
-        if (!_isActive)
+        if (!IsActive)
         {
             throw new ExecutionShutdownException();
         }
         
-        if (!_isValid)
+        if (!IsValid)
         {
             throw new InvalidOperationException("The execution is not valid.");
         }
         
-        if (_isReady)
+        if (IsReady)
         {
             throw new InvalidOperationException("The execution has already been replayed.");
         }
@@ -138,9 +139,9 @@ public sealed class WorkflowExecutionContext
         {
             await SerializeDriverAccess(async () =>
             {
-                if (_isTerminated)
+                if (IsTerminated)
                 {
-                    _isValid = false;
+                    IsValid = false;
                     throw new ExecutionDriftException(InstanceId, _progression, "The execution was terminated.");
                 }
 
@@ -171,7 +172,7 @@ public sealed class WorkflowExecutionContext
                         break;
                     
                     default:
-                        _isValid = false;
+                        IsValid = false;
                         throw new InvalidOperationException();
                 }
             });
@@ -180,22 +181,22 @@ public sealed class WorkflowExecutionContext
 
     public void CompleteReplay()
     {
-        if (!_isActive)
+        if (!IsActive)
         {
             throw new ExecutionShutdownException();
         }
         
-        if (!_isValid)
+        if (!IsValid)
         {
             throw new InvalidOperationException("The execution is not valid.");
         }
         
-        if (_isReady)
+        if (IsReady)
         {
             throw new InvalidOperationException("The execution has already been replayed.");
         }
 
-        _isReady = true;
+        IsReady = true;
     }
 
     public async Task Replay(IEnumerable<IExecutionEvent> executionEvents)
@@ -206,9 +207,9 @@ public sealed class WorkflowExecutionContext
 
     private async Task ReplayActionInvoked(ActionInvokedExecutionEvent actionInvoked)
     {
-        if (_isWaiting)
+        if (IsWaiting)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
         }
 
@@ -216,7 +217,7 @@ public sealed class WorkflowExecutionContext
 
         if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Progressed)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was terminated.");
         }
 
@@ -224,19 +225,19 @@ public sealed class WorkflowExecutionContext
 
         if (_currentCommand is not InvokeActionDriverCommand invokeAction)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The command was not invoke action.");
         }
         
         if (invokeAction.ActionName != actionInvoked.ActionName)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "Action's name mismatches.");
         }
 
         if (Crc32.HashToUInt32(invokeAction.Payload) != actionInvoked.Checksum)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The checksum mismatch.");
         }
         
@@ -245,9 +246,9 @@ public sealed class WorkflowExecutionContext
 
     private async Task ReplayWaitExecuted(WaitExecutedExecutionEvent waitExecuted)
     {
-        if (_isWaiting)
+        if (IsWaiting)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
         }
         
@@ -255,7 +256,7 @@ public sealed class WorkflowExecutionContext
 
         if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Progressed)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was terminated.");
         }
         
@@ -263,7 +264,7 @@ public sealed class WorkflowExecutionContext
         
         if (_currentCommand is not WaitDriverCommand wait)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The command was not wait.");
         }
 
@@ -272,7 +273,7 @@ public sealed class WorkflowExecutionContext
 
         if (wait.TimeoutInSeconds != null && waitExecuted.TimeoutInSeconds == null || wait.TimeoutInSeconds == null && waitExecuted.TimeoutInSeconds != null)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The wait timeouts mismatch.");
         }
 
@@ -280,7 +281,7 @@ public sealed class WorkflowExecutionContext
         {
             if (Math.Abs(wait.TimeoutInSeconds.Value - waitExecuted.TimeoutInSeconds.Value) >= 1e-6)
             {
-                _isValid = false;
+                IsValid = false;
                 throw new ExecutionDriftException(InstanceId, _progression, "The wait timeouts mismatch.");
             }
         }
@@ -289,7 +290,7 @@ public sealed class WorkflowExecutionContext
 
         if (waitExecuted.DidWait && !waitCondition)
         {
-            _isWaiting = true;
+            IsWaiting = true;
         }
         else if (!waitExecuted.DidWait && waitCondition)
         {
@@ -297,7 +298,7 @@ public sealed class WorkflowExecutionContext
         }
         else
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "Wait conditions mismatch.");
         }
     }
@@ -306,29 +307,29 @@ public sealed class WorkflowExecutionContext
     {   
         await _driver.InvokeSignalHandler(signalHandled.Channel, signalHandled.Payload);
 
-        if (_isWaiting && await _driver.EvaluateWaitCondition())
+        if (IsWaiting && await _driver.EvaluateWaitCondition())
         {
             CompleteCurrentCommand(_valueSerializer.Serialize(true));
             
-            _isWaiting = false;
+            IsWaiting = false;
         }
     }
 
     private void ReplayWaitTimeoutHandled(WaitTimeoutHandledExecutionEvent waitTimeoutHandled)
     {
-        if (_isWaiting && waitTimeoutHandled.Progression == _progression)
+        if (IsWaiting && waitTimeoutHandled.Progression == _progression)
         {
             CompleteCurrentCommand(_valueSerializer.Serialize(false));
             
-            _isWaiting = false;
+            IsWaiting = false;
         }
     }
 
     private async Task ReplayExecutionCompleted()
     {
-        if (_isWaiting)
+        if (IsWaiting)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
         }
         
@@ -336,20 +337,20 @@ public sealed class WorkflowExecutionContext
 
         if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Completed)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was not completed.");
         }
 
-        _isTerminated = true;
-        _isSuccessfullyTerminated = true;
+        IsTerminated = true;
+        IsSuccessfullyTerminated = true;
         Result = await _driver.RetrieveResult();
     }
 
     private async Task ReplayExecutionFailed(ExecutionFailedExecutionEvent executionFailed)
     {
-        if (_isWaiting)
+        if (IsWaiting)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was waiting.");
         }
         
@@ -357,12 +358,12 @@ public sealed class WorkflowExecutionContext
 
         if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Failed)
         {
-            _isValid = false;
+            IsValid = false;
             throw new ExecutionDriftException(InstanceId, _progression, "The execution was not failed unexpectedly.");
         }
         
-        _isTerminated = true;
-        _isSuccessfullyTerminated = false;
+        IsTerminated = true;
+        IsSuccessfullyTerminated = false;
         Failure = executionFailed.FailureMessage;
     }
     
@@ -377,24 +378,24 @@ public sealed class WorkflowExecutionContext
             throw new ArgumentOutOfRangeException(nameof(maximumNumberOfAdvancements), "The maximumNumberOfAdvancements must be greater than zero.");
         }
         
-        if (!_isActive)
+        if (!IsActive)
         {
             throw new ExecutionShutdownException();
         }
         
-        if (!_isValid)
+        if (!IsValid)
         {
             throw new InvalidOperationException("The execution is not valid.");
         }
         
-        if (!_isReady)
+        if (!IsReady)
         {
             throw new InvalidOperationException("The execution is not ready.");
         }
 
-        if (_isTerminated)
+        if (IsTerminated)
         {
-            return _isSuccessfullyTerminated ? ExecutionAdvancement.Completed(0) : ExecutionAdvancement.Failed(0);
+            return IsSuccessfullyTerminated ? ExecutionAdvancement.Completed(0) : ExecutionAdvancement.Failed(0);
         }
         
         var numberOfSuccessAdvancements = 0;
@@ -430,7 +431,7 @@ public sealed class WorkflowExecutionContext
 
     private async Task<(ExecutionAdvancementStatus Status, byte[]? TransientFailure)> AdvanceOne()
     {
-        if (_isWaiting)
+        if (IsWaiting)
         {
             return (ExecutionAdvancementStatus.Waiting, null);
         }
@@ -446,8 +447,8 @@ public sealed class WorkflowExecutionContext
                     break;
                 
                 case WorkflowDriverAdvancement.AdvancementStatus.Completed:
-                    _isTerminated = true;
-                    _isSuccessfullyTerminated = true;
+                    IsTerminated = true;
+                    IsSuccessfullyTerminated = true;
                     Result = await SerializeDriverAccess(() => _driver.RetrieveResult());
                 
                     _pendingExecutionEvents.Add(new ExecutionCompletedExecutionEvent());
@@ -457,8 +458,8 @@ public sealed class WorkflowExecutionContext
                 case WorkflowDriverAdvancement.AdvancementStatus.Failed:
                     var failureMessage = advancement.Failure.Message;
                     
-                    _isTerminated = true;
-                    _isSuccessfullyTerminated = false;
+                    IsTerminated = true;
+                    IsSuccessfullyTerminated = false;
                     Failure = _valueSerializer.Serialize(failureMessage);
                     
                     _pendingExecutionEvents.Add(new ExecutionFailedExecutionEvent
@@ -469,7 +470,7 @@ public sealed class WorkflowExecutionContext
                     return (ExecutionAdvancementStatus.Failed, null);
                 
                 default:
-                    _isValid = false;
+                    IsValid = false;
                     throw new InvalidOperationException();
             }
         }
@@ -531,7 +532,7 @@ public sealed class WorkflowExecutionContext
                         }
                     }
                     
-                    _isWaiting = true;
+                    IsWaiting = true;
                 }
                 else
                 {
@@ -540,11 +541,11 @@ public sealed class WorkflowExecutionContext
                 
                 _pendingExecutionEvents.Add(new WaitExecutedExecutionEvent
                 {
-                    DidWait = _isWaiting,
+                    DidWait = IsWaiting,
                     TimeoutInSeconds = wait.TimeoutInSeconds
                 });
 
-                if (_isWaiting)
+                if (IsWaiting)
                 {
                     return (ExecutionAdvancementStatus.Waiting, null);
                 }
@@ -552,7 +553,7 @@ public sealed class WorkflowExecutionContext
                 break;
             
             default:
-                _isValid = false;
+                IsValid = false;
                 throw new InvalidOperationException(); 
         }
 
@@ -565,22 +566,22 @@ public sealed class WorkflowExecutionContext
 
     public async Task<bool> HandleNotifications(IEnumerable<INotification> notifications)
     {
-        if (!_isActive)
+        if (!IsActive)
         {
             throw new ExecutionShutdownException();
         }
         
-        if (!_isValid)
+        if (!IsValid)
         {
             throw new InvalidOperationException("The execution is not valid.");
         }
         
-        if (!_isReady)
+        if (!IsReady)
         {
             throw new InvalidOperationException("The execution is not ready.");
         }
         
-        if (_isTerminated)
+        if (IsTerminated)
         {
             throw new InvalidOperationException("The execution is terminated.");
         }
@@ -591,7 +592,7 @@ public sealed class WorkflowExecutionContext
             {
                 await _semaphore.WaitAsync();
 
-                if (!_isActive)
+                if (!IsActive)
                 {
                     throw new ExecutionShutdownException();
                 }
@@ -614,11 +615,11 @@ public sealed class WorkflowExecutionContext
             case SignalNotification signal:
                 await _driver.InvokeSignalHandler(signal.Channel, signal.Payload);
                     
-                if (_isWaiting && await _driver.EvaluateWaitCondition())
+                if (IsWaiting && await _driver.EvaluateWaitCondition())
                 {
                     CompleteCurrentCommand(_valueSerializer.Serialize(true));
                         
-                    _isWaiting = false;
+                    IsWaiting = false;
                 }
                     
                 _pendingExecutionEvents.Add(new SignalHandledExecutionEvent
@@ -630,11 +631,11 @@ public sealed class WorkflowExecutionContext
                 break;
                 
             case WaitTimeoutNotification waitTimeout:
-                if (_isWaiting && _progression == waitTimeout.Progression)
+                if (IsWaiting && _progression == waitTimeout.Progression)
                 {
                     CompleteCurrentCommand(_valueSerializer.Serialize(false));
                     
-                    _isWaiting = false;
+                    IsWaiting = false;
                 }
                     
                 _pendingExecutionEvents.Add(new WaitTimeoutHandledExecutionEvent
@@ -645,7 +646,7 @@ public sealed class WorkflowExecutionContext
                 break;
                 
             default:
-                _isValid = false;
+                IsValid = false;
                 throw new InvalidOperationException();
         }
     }
@@ -665,7 +666,7 @@ public sealed class WorkflowExecutionContext
         {
             await _semaphore.WaitAsync();
 
-            if (!_isActive)
+            if (!IsActive)
             {
                 throw new ExecutionShutdownException();
             }
@@ -684,7 +685,7 @@ public sealed class WorkflowExecutionContext
         {
             await _semaphore.WaitAsync();
 
-            if (!_isActive)
+            if (!IsActive)
             {
                 throw new ExecutionShutdownException();
             }
@@ -715,12 +716,12 @@ public sealed class WorkflowExecutionContext
         {
             await _semaphore.WaitAsync();
 
-            if (!_isActive)
+            if (!IsActive)
             {
                 return;
             }
 
-            _isActive = false;
+            IsActive = false;
         }
         finally
         {
