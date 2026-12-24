@@ -5,7 +5,7 @@ using Crc32 = System.IO.Hashing.Crc32;
 
 namespace Graphene.Core.Execution;
 
-public sealed class WorkflowExecutionContext
+public sealed class WorkflowExecutionOrchestrator
 {
     public readonly Guid InstanceId;
     public readonly Guid? ParentId;
@@ -55,7 +55,7 @@ public sealed class WorkflowExecutionContext
     /// </summary>
     public bool IsSuccessfullyTerminated { get; private set; }
     public byte[]? Result { get; private set; }
-    public byte[]? Failure { get; private set; }
+    public string? Failure { get; private set; }
     
     /// <summary>
     /// The main orchestration advancement progression.
@@ -78,7 +78,7 @@ public sealed class WorkflowExecutionContext
     private readonly List<IExecutionEvent> _pendingExecutionEvents;
     public IReadOnlyList<IExecutionEvent> PendingExecutionEvents => _pendingExecutionEvents;
 
-    public WorkflowExecutionContext(
+    public WorkflowExecutionOrchestrator(
         Guid instanceId,
         Guid? parentId,
         IValueSerializer valueSerializer,
@@ -429,7 +429,7 @@ public sealed class WorkflowExecutionContext
         return ExecutionAdvancement.Progressible(numberOfSuccessAdvancements);
     }
 
-    private async Task<(ExecutionAdvancementStatus Status, byte[]? TransientFailure)> AdvanceOne()
+    private async Task<(ExecutionAdvancementStatus Status, string? TransientFailure)> AdvanceOne()
     {
         if (IsWaiting)
         {
@@ -460,7 +460,7 @@ public sealed class WorkflowExecutionContext
                     
                     IsTerminated = true;
                     IsSuccessfullyTerminated = false;
-                    Failure = _valueSerializer.Serialize(failureMessage);
+                    Failure = failureMessage;
                     
                     _pendingExecutionEvents.Add(new ExecutionFailedExecutionEvent
                     {
@@ -481,28 +481,28 @@ public sealed class WorkflowExecutionContext
                 var actionName = invokeAction.ActionName;
                 var payload = invokeAction.Payload;
                 
-                ActionInvocationResult result;
+                ActionInvocationResult actionInvocationResult;
 
                 try
                 {
-                    result = await _environment.InvokeAction(actionName, payload, _shutdownTokenSource.Token);
+                    actionInvocationResult = await _environment.InvokeAction(actionName, payload, _shutdownTokenSource.Token);
                 }
                 catch (OperationCanceledException operationCanceledException) when (operationCanceledException.CancellationToken == _shutdownTokenSource.Token)
                 {
                     throw new ExecutionShutdownException();
                 }
 
-                if (!result.IsSuccessful)
+                if (!actionInvocationResult.IsSuccessful)
                 {
-                    return (ExecutionAdvancementStatus.TransientlyFailed, result.Payload);
+                    return (ExecutionAdvancementStatus.TransientlyFailed, actionInvocationResult.FailureMessage);
                 }
                 
-                CompleteCurrentCommand(result.Payload);
+                CompleteCurrentCommand(actionInvocationResult.Outcome);
                     
                 _pendingExecutionEvents.Add(new ActionInvokedExecutionEvent
                 {
                     ActionName = actionName,
-                    Outcome = result.Payload,
+                    Outcome = actionInvocationResult.Outcome,
                     Checksum = Crc32.HashToUInt32(invokeAction.Payload)
                 });
                 
@@ -515,20 +515,20 @@ public sealed class WorkflowExecutionContext
                 {
                     if (wait.TimeoutInSeconds.HasValue)
                     {
-                        bool registrationSuccessful;
+                        WaitTimeoutRegistrationResult waitTimeoutRegistrationResult;
                         
                         try
                         {
-                            registrationSuccessful = await _environment.RegisterWaitTimeout(InstanceId, _progression, wait.TimeoutInSeconds.Value, _shutdownTokenSource.Token);
+                            waitTimeoutRegistrationResult = await _environment.RegisterWaitTimeout(InstanceId, _progression, wait.TimeoutInSeconds.Value, _shutdownTokenSource.Token);
                         }
                         catch (OperationCanceledException operationCanceledException) when (operationCanceledException.CancellationToken == _shutdownTokenSource.Token)
                         {
                             throw new ExecutionShutdownException();
                         }
 
-                        if (!registrationSuccessful)
+                        if (!waitTimeoutRegistrationResult.IsSuccessful)
                         {
-                            return (ExecutionAdvancementStatus.TransientlyFailed, _valueSerializer.Serialize("Couldn't register wait timeout at the moment."));
+                            return (ExecutionAdvancementStatus.TransientlyFailed, waitTimeoutRegistrationResult.FailureMessage);
                         }
                     }
                     
@@ -746,9 +746,9 @@ public readonly struct ExecutionAdvancement
 
     public readonly int NumberOfSuccessAdvancements;
     
-    public readonly byte[]? TransientFailure;
+    public readonly string TransientFailure;
 
-    private ExecutionAdvancement(ExecutionAdvancementStatus status, int numberOfSuccessAdvancements, byte[]? transientFailure)
+    private ExecutionAdvancement(ExecutionAdvancementStatus status, int numberOfSuccessAdvancements, string transientFailure)
     {
         Status = status;
         NumberOfSuccessAdvancements = numberOfSuccessAdvancements;
@@ -757,25 +757,25 @@ public readonly struct ExecutionAdvancement
 
     public static ExecutionAdvancement Progressible(int numberOfSuccessAdvancements)
     {
-        return new ExecutionAdvancement(ExecutionAdvancementStatus.Progressible, numberOfSuccessAdvancements, null);
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Progressible, numberOfSuccessAdvancements, null!);
     }
     
     public static ExecutionAdvancement Waiting(int numberOfSuccessAdvancements)
     {
-        return new ExecutionAdvancement(ExecutionAdvancementStatus.Waiting, numberOfSuccessAdvancements, null);
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Waiting, numberOfSuccessAdvancements, null!);
     }
 
     public static ExecutionAdvancement Completed(int numberOfSuccessAdvancements)
     {
-        return new ExecutionAdvancement(ExecutionAdvancementStatus.Completed, numberOfSuccessAdvancements, null);
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Completed, numberOfSuccessAdvancements, null!);
     }
     
     public static ExecutionAdvancement Failed(int numberOfSuccessAdvancements)
     {
-        return new ExecutionAdvancement(ExecutionAdvancementStatus.Failed, numberOfSuccessAdvancements, null);
+        return new ExecutionAdvancement(ExecutionAdvancementStatus.Failed, numberOfSuccessAdvancements, null!);
     }
     
-    public static ExecutionAdvancement TransientlyFailed(int numberOfSuccessAdvancements, byte[] transientFailure)
+    public static ExecutionAdvancement TransientlyFailed(int numberOfSuccessAdvancements, string transientFailure)
     {
         return new ExecutionAdvancement(ExecutionAdvancementStatus.TransientlyFailed, numberOfSuccessAdvancements, transientFailure);
     }
