@@ -34,5 +34,5 @@ public sealed class ExecutionCompletedExecutionEvent : IExecutionEvent {}
 
 public sealed class ExecutionFailedExecutionEvent : IExecutionEvent
 {
-    public byte[] FailureMessage { get; set; } = null!;
+    public string FailureMessage { get; set; } = null!;
 }
