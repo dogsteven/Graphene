@@ -58,6 +58,11 @@ public sealed class WorkflowExecutionOrchestrator
     public string? Failure { get; private set; }
     
     /// <summary>
+    /// The inbox cursor of the execution
+    /// </summary>
+    public int InboxCursor { get; private set; }
+    
+    /// <summary>
     /// The main orchestration advancement progression.
     /// </summary>
     private int _progression;
@@ -108,6 +113,8 @@ public sealed class WorkflowExecutionOrchestrator
         IsSuccessfullyTerminated = false;
         Result = null;
         Failure = null;
+
+        InboxCursor = 0;
 
         _progression = 0;
         _previousOutcome = null!;
@@ -313,6 +320,8 @@ public sealed class WorkflowExecutionOrchestrator
             
             IsWaiting = false;
         }
+
+        ++InboxCursor;
     }
 
     private void ReplayWaitTimeoutHandled(WaitTimeoutHandledExecutionEvent waitTimeoutHandled)
@@ -323,6 +332,8 @@ public sealed class WorkflowExecutionOrchestrator
             
             IsWaiting = false;
         }
+        
+        ++InboxCursor;
     }
 
     private async Task ReplayExecutionCompleted()
@@ -627,7 +638,7 @@ public sealed class WorkflowExecutionOrchestrator
                     Channel = signal.Channel,
                     Payload = signal.Payload
                 });
-                    
+
                 break;
                 
             case WaitTimeoutNotification waitTimeout:
@@ -642,13 +653,15 @@ public sealed class WorkflowExecutionOrchestrator
                 {
                     Progression = waitTimeout.Progression
                 });
-                    
+
                 break;
                 
             default:
                 IsValid = false;
                 throw new InvalidOperationException();
         }
+
+        ++InboxCursor;
     }
 
     #endregion
