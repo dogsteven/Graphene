@@ -162,7 +162,7 @@ public sealed class WorkflowWorker
                                 TaskSlot = new WorkflowRunTaskSlot
                                 {
                                     MaxAdvancements = taskSlotInfo.MaxAdvancements,
-                                    // CommitSuspended overwrites DoneAdvancements.
+                                    // Snapshot carries the absolute DoneAdvancements for the task slot.
                                     DoneAdvancements = taskSlotInfo.DoneAdvancements + advancement.DoneAdvancements
                                 },
                                 Suspension = new WorkflowRunSuspensionInfo

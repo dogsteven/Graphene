@@ -83,6 +83,9 @@ public sealed class WorkflowRunTaskSlot
 {
     public required int MaxAdvancements { get; set; }
 
+    /// <summary>
+    /// Total advancements completed so far for this task slot. Stores must persist this absolute value as given rather than incrementing any prior value.
+    /// </summary>
     public required int DoneAdvancements { get; set; }
 }
 
