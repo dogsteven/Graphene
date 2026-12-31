@@ -141,15 +141,38 @@ public sealed class WorkflowWorker
                         if (advancement.Status == RunAdvancementStatus.TransientlyFailed)
                         {
                             // Skip notifications until the interrupted turn boundary finishes.
-                            var suspendedCommitPayload = new SuspendedCommitPayload
+                            var pendingExecutionEvents = runState.Executor.PendingExecutionEvents;
+                            var nextExecutionHistoryLength = runState.ExecutionHistoryLength + pendingExecutionEvents.Count;
+
+                            var snapshot = new WorkflowRunSnapshot
                             {
-                                PendingExecutionEvents = runState.Executor.PendingExecutionEvents,
-                                // CommitSuspended overwrites DoneAdvancements.
-                                DoneAdvancements = taskSlotInfo.DoneAdvancements + advancement.DoneAdvancements,
-                                TransientFailure = advancement.TransientFailure ?? "Environment invocation failed transiently."
+                                Version = version + 1,
+                                ParentRunId = runState.Executor.ParentRunId,
+                                BlueprintId = runState.BlueprintId,
+                                Input = runState.Input,
+                                ExecutionHistoryLength = nextExecutionHistoryLength,
+                                ExecutionProgress = new WorkflowRunExecutionProgress
+                                {
+                                    IsWaiting = runState.Executor.IsWaiting,
+                                    ExecutionStatus = runState.Executor.Status,
+                                    InboxCursor = runState.Executor.InboxCursor,
+                                    Result = null,
+                                    FailureMessage = null
+                                },
+                                TaskSlot = new WorkflowRunTaskSlot
+                                {
+                                    MaxAdvancements = taskSlotInfo.MaxAdvancements,
+                                    // Snapshot carries the absolute DoneAdvancements for the task slot.
+                                    DoneAdvancements = taskSlotInfo.DoneAdvancements + advancement.DoneAdvancements
+                                },
+                                Suspension = new WorkflowRunSuspensionInfo
+                                {
+                                    TransientFailure = advancement.TransientFailure ?? "Environment invocation failed transiently."
+                                },
+                                Drift = null
                             };
 
-                            if (await _runStore.CommitSuspended(runId, version, suspendedCommitPayload, _shutdownToken).ConfigureAwait(false))
+                            if (await _runStore.Commit(runId, version, taskSlotInfo.ConcurrencyToken, snapshot, pendingExecutionEvents, _shutdownToken).ConfigureAwait(false))
                             {
                                 isCommitted = true;
 
@@ -157,6 +180,7 @@ public sealed class WorkflowWorker
                                 {
                                     runState.Executor.ClearPendingExecutionEvents();
                                     runState.Version++;
+                                    runState.ExecutionHistoryLength = nextExecutionHistoryLength;
                                     shouldEvict = false;
                                 }
                             }
@@ -181,17 +205,30 @@ public sealed class WorkflowWorker
                                 failureMessage = runState.Executor.FailureMessage ?? throw new InvalidOperationException($"Run {runId} (version {version}) failed without a failure message.");
                             }
 
-                            var successfulCommitPayload = new SuccessfulCommitPayload
+                            var pendingExecutionEvents = runState.Executor.PendingExecutionEvents;
+                            var nextExecutionHistoryLength = runState.ExecutionHistoryLength + pendingExecutionEvents.Count;
+
+                            var snapshot = new WorkflowRunSnapshot
                             {
-                                PendingExecutionEvents = runState.Executor.PendingExecutionEvents,
-                                IsWaiting = runState.Executor.IsWaiting,
-                                ExecutionStatus = runState.Executor.Status,
-                                InboxCursor = runState.Executor.InboxCursor,
-                                Result = result,
-                                FailureMessage = failureMessage
+                                Version = version + 1,
+                                ParentRunId = runState.Executor.ParentRunId,
+                                BlueprintId = runState.BlueprintId,
+                                Input = runState.Input,
+                                ExecutionHistoryLength = nextExecutionHistoryLength,
+                                ExecutionProgress = new WorkflowRunExecutionProgress
+                                {
+                                    IsWaiting = runState.Executor.IsWaiting,
+                                    ExecutionStatus = runState.Executor.Status,
+                                    InboxCursor = runState.Executor.InboxCursor,
+                                    Result = result,
+                                    FailureMessage = failureMessage
+                                },
+                                TaskSlot = null,
+                                Suspension = null,
+                                Drift = null
                             };
 
-                            if (await _runStore.CommitSuccessful(runId, version, successfulCommitPayload, _shutdownToken).ConfigureAwait(false))
+                            if (await _runStore.Commit(runId, version, taskSlotInfo.ConcurrencyToken, snapshot, pendingExecutionEvents, _shutdownToken).ConfigureAwait(false))
                             {
                                 isCommitted = true;
 
@@ -199,6 +236,7 @@ public sealed class WorkflowWorker
                                 {
                                     runState.Executor.ClearPendingExecutionEvents();
                                     runState.Version++;
+                                    runState.ExecutionHistoryLength = nextExecutionHistoryLength;
                                     shouldEvict = false;
                                 }
                             }
@@ -323,13 +361,24 @@ public sealed class WorkflowWorker
                 }
                 catch (ExecutionDriftException drifted)
                 {
-                    var driftedCommitPayload = new DriftedCommitPayload
+                    var snapshot = new WorkflowRunSnapshot
                     {
-                        Progression = drifted.Progression,
-                        Message = drifted.Message
+                        Version = version + 1,
+                        ParentRunId = executionInfo.ParentRunId,
+                        BlueprintId = executionInfo.BlueprintId,
+                        Input = executionInfo.Input,
+                        ExecutionHistoryLength = executionInfo.ExecutionHistoryLength,
+                        ExecutionProgress = null,
+                        TaskSlot = null,
+                        Suspension = null,
+                        Drift = new WorkflowRunDriftInfo
+                        {
+                            Progression = drifted.Progression,
+                            Message = drifted.Message
+                        }
                     };
 
-                    await _runStore.CommitDrifted(runId, version, driftedCommitPayload, _shutdownToken).ConfigureAwait(false);
+                    await _runStore.Commit(runId, version, executionInfo.ConcurrencyToken, snapshot, [], _shutdownToken).ConfigureAwait(false);
                     return null;
                 }
             }
@@ -345,7 +394,10 @@ public sealed class WorkflowWorker
             runState = new WorkflowRunState
             {
                 Executor = executor,
-                Version = version
+                Version = version,
+                BlueprintId = executionInfo.BlueprintId,
+                Input = executionInfo.Input,
+                ExecutionHistoryLength = executionInfo.ExecutionHistoryLength
             };
 
             _runStateCache.Insert(runId, runState);
@@ -466,4 +518,10 @@ public sealed class WorkflowRunState
     public required WorkflowRunExecutor Executor { get; set; }
 
     public required int Version { get; set; }
+
+    public required Guid BlueprintId { get; set; }
+
+    public required byte[] Input { get; set; }
+
+    public required int ExecutionHistoryLength { get; set; }
 }
