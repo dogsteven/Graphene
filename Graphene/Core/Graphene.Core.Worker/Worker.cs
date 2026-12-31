@@ -21,6 +21,15 @@ public sealed class WorkflowWorker
 
     private readonly IConcurrentCache<Guid, WorkflowRunState> _runStateCache;
 
+    private readonly Lock _lifecycleLock = new();
+    private readonly CancellationTokenSource _shutdownTokenSource = new();
+    private readonly CancellationToken _shutdownToken;
+    private readonly TaskCompletionSource _drainedTcs = new(TaskCreationOptions.RunContinuationsAsynchronously);
+
+    private int _activeHandles;
+    private bool _isShutDown;
+    private Task? _shutdownTask;
+
     public WorkflowWorker(
         IWorkflowRunStore runStore,
         INotificationInboxStore inboxStore,
@@ -43,15 +52,64 @@ public sealed class WorkflowWorker
         _environment = environment;
 
         _runStateCache = cacheFactory.Create();
+        _shutdownToken = _shutdownTokenSource.Token;
     }
 
     /// <summary>
     /// Executes a distributor task and acknowledges or negative-acknowledges it based on outcome.
     /// </summary>
-    public async Task Handle(IDistributorTask distributorTask, CancellationToken shutdownToken)
+    public async Task Handle(IDistributorTask distributorTask)
     {
         ArgumentNullException.ThrowIfNull(distributorTask);
 
+        if (!TryEnterHandle())
+        {
+            await distributorTask.NegativeAcknowledge().ConfigureAwait(false);
+            return;
+        }
+
+        try
+        {
+            await HandleCore(distributorTask).ConfigureAwait(false);
+        }
+        finally
+        {
+            ExitHandle();
+        }
+    }
+
+    /// <summary>
+    /// Stops accepting new tasks, cancels in-flight work, waits for active calls to finish,
+    /// and shuts down all remaining cached workflow executors.
+    /// </summary>
+    public Task Shutdown()
+    {
+        TaskCompletionSource shutdownTcs;
+
+        lock (_lifecycleLock)
+        {
+            if (_shutdownTask != null)
+            {
+                return _shutdownTask;
+            }
+
+            _isShutDown = true;
+
+            if (_activeHandles == 0)
+            {
+                _drainedTcs.TrySetResult();
+            }
+
+            shutdownTcs = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            _shutdownTask = shutdownTcs.Task;
+        }
+
+        _ = ShutdownCore(shutdownTcs);
+        return shutdownTcs.Task;
+    }
+
+    private async Task HandleCore(IDistributorTask distributorTask)
+    {
         var runId = distributorTask.RunId;
         var version = distributorTask.Version;
         var isCommitted = false;
@@ -59,7 +117,7 @@ public sealed class WorkflowWorker
         try
         {
             // Drop stale deliveries before touching the cache or replaying.
-            var taskSlotInfo = await _runStore.RetrieveTaskSlotInfo(runId, shutdownToken).ConfigureAwait(false);
+            var taskSlotInfo = await _runStore.RetrieveTaskSlotInfo(runId, _shutdownToken).ConfigureAwait(false);
 
             if (taskSlotInfo != null && taskSlotInfo.Version == version)
             {
@@ -69,12 +127,12 @@ public sealed class WorkflowWorker
                 }
 
                 var remainingAdvancements = taskSlotInfo.MaxAdvancements - taskSlotInfo.DoneAdvancements;
-                var runState = await PrepareRunState(runId, version, shutdownToken).ConfigureAwait(false);
+                var runState = await PrepareRunState(runId, version).ConfigureAwait(false);
 
                 if (runState != null)
                 {
                     var shouldEvict = true;
-                    var shutdownRegistration = shutdownToken.Register(static state => _ = SafeShutdown((WorkflowRunExecutor)state!), runState.Executor);
+                    var shutdownRegistration = _shutdownToken.Register(static state => _ = SafeShutdown((WorkflowRunExecutor)state!), runState.Executor);
 
                     try
                     {
@@ -91,11 +149,11 @@ public sealed class WorkflowWorker
                                 TransientFailure = advancement.TransientFailure ?? "Environment invocation failed transiently."
                             };
 
-                            if (await _runStore.CommitSuspended(runId, version, suspendedCommitPayload, shutdownToken).ConfigureAwait(false))
+                            if (await _runStore.CommitSuspended(runId, version, suspendedCommitPayload, _shutdownToken).ConfigureAwait(false))
                             {
                                 isCommitted = true;
 
-                                if (!shutdownToken.IsCancellationRequested)
+                                if (!_shutdownToken.IsCancellationRequested)
                                 {
                                     runState.Executor.ClearPendingExecutionEvents();
                                     runState.Version++;
@@ -107,7 +165,7 @@ public sealed class WorkflowWorker
                         {
                             if (advancement.Status != RunAdvancementStatus.Completed && advancement.Status != RunAdvancementStatus.Failed)
                             {
-                                var notifications = await _inboxStore.RetrieveNotifications(runId, runState.Executor.InboxCursor, NotificationBatchSize, shutdownToken).ConfigureAwait(false);
+                                var notifications = await _inboxStore.RetrieveNotifications(runId, runState.Executor.InboxCursor, NotificationBatchSize, _shutdownToken).ConfigureAwait(false);
                                 await runState.Executor.HandleNotifications(notifications).ConfigureAwait(false);
                             }
 
@@ -133,11 +191,11 @@ public sealed class WorkflowWorker
                                 FailureMessage = failureMessage
                             };
 
-                            if (await _runStore.CommitSuccessful(runId, version, successfulCommitPayload, shutdownToken).ConfigureAwait(false))
+                            if (await _runStore.CommitSuccessful(runId, version, successfulCommitPayload, _shutdownToken).ConfigureAwait(false))
                             {
                                 isCommitted = true;
 
-                                if (runState.Executor.Status == RunExecutionStatus.Running && !shutdownToken.IsCancellationRequested)
+                                if (runState.Executor.Status == RunExecutionStatus.Running && !_shutdownToken.IsCancellationRequested)
                                 {
                                     runState.Executor.ClearPendingExecutionEvents();
                                     runState.Version++;
@@ -150,7 +208,7 @@ public sealed class WorkflowWorker
                     {
                         await shutdownRegistration.DisposeAsync().ConfigureAwait(false);
 
-                        if (shutdownToken.IsCancellationRequested)
+                        if (_shutdownToken.IsCancellationRequested)
                         {
                             shouldEvict = true;
                         }
@@ -175,7 +233,7 @@ public sealed class WorkflowWorker
             await distributorTask.NegativeAcknowledge().ConfigureAwait(false);
             return;
         }
-        catch (OperationCanceledException) when (shutdownToken.IsCancellationRequested)
+        catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
         {
             if (isCommitted)
             {
@@ -200,7 +258,7 @@ public sealed class WorkflowWorker
         await distributorTask.Acknowledge().ConfigureAwait(false);
     }
 
-    private async Task<WorkflowRunState?> PrepareRunState(Guid runId, int version, CancellationToken shutdownToken)
+    private async Task<WorkflowRunState?> PrepareRunState(Guid runId, int version)
     {
         var runState = _runStateCache.Read(runId);
 
@@ -215,7 +273,7 @@ public sealed class WorkflowWorker
             await SafeShutdown(runState.Executor).ConfigureAwait(false);
         }
 
-        var executionInfo = await _runStore.RetrieveExecutionInfo(runId, shutdownToken).ConfigureAwait(false);
+        var executionInfo = await _runStore.RetrieveExecutionInfo(runId, _shutdownToken).ConfigureAwait(false);
 
         if (executionInfo == null || executionInfo.Version != version)
         {
@@ -227,7 +285,7 @@ public sealed class WorkflowWorker
             throw new InvalidOperationException($"Run {runId} (version {version}) reported negative execution history length: {executionInfo.ExecutionHistoryLength}.");
         }
 
-        var driver = await _driverFactory.Create(executionInfo.BlueprintId, executionInfo.Input, shutdownToken).ConfigureAwait(false);
+        var driver = await _driverFactory.Create(executionInfo.BlueprintId, executionInfo.Input, _shutdownToken).ConfigureAwait(false);
         WorkflowRunExecutor executor;
 
         try
@@ -241,16 +299,16 @@ public sealed class WorkflowWorker
         }
 
         var keepExecutor = false;
-        var shutdownRegistration = shutdownToken.Register(static state => _ = SafeShutdown((WorkflowRunExecutor)state!), executor);
+        var shutdownRegistration = _shutdownToken.Register(static state => _ = SafeShutdown((WorkflowRunExecutor)state!), executor);
 
         try
         {
-            shutdownToken.ThrowIfCancellationRequested();
+            _shutdownToken.ThrowIfCancellationRequested();
 
-            var executionHistory = _runStore.RetrieveExecutionHistory(runId, shutdownToken);
+            var executionHistory = _runStore.RetrieveExecutionHistory(runId, _shutdownToken);
             var executionHistoryLength = 0;
 
-            await foreach (var executionEventSegment in executionHistory.Chunk(ReplaySegmentSize).WithCancellation(shutdownToken).ConfigureAwait(false))
+            await foreach (var executionEventSegment in executionHistory.Chunk(ReplaySegmentSize).WithCancellation(_shutdownToken).ConfigureAwait(false))
             {
                 // Concurrent commit appended past the expected version boundary.
                 if (executionEventSegment.Length > executionInfo.ExecutionHistoryLength - executionHistoryLength)
@@ -271,7 +329,7 @@ public sealed class WorkflowWorker
                         Message = drifted.Message
                     };
 
-                    await _runStore.CommitDrifted(runId, version, driftedCommitPayload, shutdownToken).ConfigureAwait(false);
+                    await _runStore.CommitDrifted(runId, version, driftedCommitPayload, _shutdownToken).ConfigureAwait(false);
                     return null;
                 }
             }
@@ -282,7 +340,7 @@ public sealed class WorkflowWorker
             }
 
             executor.CompleteReplay();
-            shutdownToken.ThrowIfCancellationRequested();
+            _shutdownToken.ThrowIfCancellationRequested();
 
             runState = new WorkflowRunState
             {
@@ -303,6 +361,67 @@ public sealed class WorkflowWorker
                 await SafeShutdown(executor).ConfigureAwait(false);
             }
         }
+    }
+
+    private bool TryEnterHandle()
+    {
+        lock (_lifecycleLock)
+        {
+            if (_isShutDown)
+            {
+                return false;
+            }
+
+            _activeHandles++;
+            return true;
+        }
+    }
+
+    private void ExitHandle()
+    {
+        lock (_lifecycleLock)
+        {
+            _activeHandles--;
+
+            if (_isShutDown && _activeHandles == 0)
+            {
+                _drainedTcs.TrySetResult();
+            }
+        }
+    }
+
+    private async Task ShutdownCore(TaskCompletionSource shutdownTcs)
+    {
+        try
+        {
+            await _shutdownTokenSource.CancelAsync().ConfigureAwait(false);
+            await _drainedTcs.Task.ConfigureAwait(false);
+            await ShutdownCachedExecutors().ConfigureAwait(false);
+            shutdownTcs.TrySetResult();
+        }
+        catch (Exception exception)
+        {
+            shutdownTcs.TrySetException(exception);
+        }
+    }
+
+    private async Task ShutdownCachedExecutors()
+    {
+        var cachedStates = _runStateCache.Drain();
+
+        if (cachedStates.Count == 0)
+        {
+            return;
+        }
+
+        var shutdownTasks = new List<Task>(cachedStates.Count);
+
+        foreach (var runState in cachedStates)
+        {
+            shutdownTasks.Add(SafeShutdown(runState.Executor));
+        }
+
+        await Task.WhenAll(shutdownTasks).ConfigureAwait(false);
     }
 
     private static async Task SafeShutdown(WorkflowRunExecutor executor)
