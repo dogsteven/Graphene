@@ -1,5 +1,6 @@
 <Solution>
   <Folder Name="/Core/">
     <Project Path="Graphene/Core/Graphene.Core.Execution/Graphene.Core.Execution.csproj" />
+    <Project Path="Graphene/Core/Graphene.Core.Worker/Graphene.Core.Worker.csproj" />
   </Folder>
 </Solution>
