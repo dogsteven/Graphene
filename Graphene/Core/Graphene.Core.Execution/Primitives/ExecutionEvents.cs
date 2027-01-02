@@ -1,7 +1,7 @@
 namespace Graphene.Core.Execution.Primitives;
 
 /// <summary>
-/// Marker interface for immutable execution history events emitted by <see cref="WorkflowRunExecutor"/>.
+/// Marker interface for execution history events emitted by <see cref="WorkflowRunExecutor"/>.
 /// </summary>
 public interface IExecutionEvent;
 
@@ -34,8 +34,3 @@ public sealed class WaitTimeoutHandledExecutionEvent : IExecutionEvent
 }
 
 public sealed class ExecutionCompletedExecutionEvent : IExecutionEvent;
-
-public sealed class ExecutionFailedExecutionEvent : IExecutionEvent
-{
-    public required string FailureMessage { get; set; }
-}

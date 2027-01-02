@@ -1,8 +1,13 @@
 namespace Graphene.Core.Execution.Abstractions;
 
 /// <summary>
-/// Provides external side-effecting operations for workflow run execution.
+/// Provides external side-effecting operations for a workflow run.
 /// </summary>
+/// <remarks>
+/// <see cref="WorkflowRunExecutor"/> invokes these methods only during live <see cref="WorkflowRunExecutor.Advance"/>, never during replay or notification handling.
+/// Environmental transient failures must be reported via <see cref="ActionInvocationResult.Failure(string)"/> or <see cref="WaitTimeoutRegistrationResult.Failure(string)"/>.
+/// Implementations must throw <see cref="OperationCanceledException"/> only when canceled by the supplied shutdown token; any other exception, or returning a successful <see cref="ActionInvocationResult"/> with a <see langword="null"/> <see cref="ActionInvocationResult.Outcome"/>, is treated as an internal technical failure and transitions the executor to <see cref="ExecutorPhase.Faulted"/>.
+/// </remarks>
 public interface IExecutionEnvironment
 {
     /// <summary>
@@ -11,10 +16,6 @@ public interface IExecutionEnvironment
     /// <param name="actionName">The action identifier.</param>
     /// <param name="payload">The serialized action input.</param>
     /// <param name="shutdownToken">Cancellation token signaled when the executor shuts down.</param>
-    /// <remarks>
-    /// Implementations return transient failures via <see cref="ActionInvocationResult.Failure(string)"/>
-    /// and throw only <see cref="OperationCanceledException"/> triggered by <paramref name="shutdownToken"/>.
-    /// </remarks>
     Task<ActionInvocationResult> InvokeAction(string actionName, byte[] payload, CancellationToken shutdownToken);
 
     /// <summary>
@@ -24,10 +25,6 @@ public interface IExecutionEnvironment
     /// <param name="progression">The progression index of the wait command.</param>
     /// <param name="timeoutInSeconds">The timeout duration in seconds.</param>
     /// <param name="shutdownToken">Cancellation token signaled when the executor shuts down.</param>
-    /// <remarks>
-    /// Implementations return transient failures via <see cref="WaitTimeoutRegistrationResult.Failure(string)"/>
-    /// and throw only <see cref="OperationCanceledException"/> triggered by <paramref name="shutdownToken"/>.
-    /// </remarks>
     Task<WaitTimeoutRegistrationResult> RegisterWaitTimeout(Guid runId, int progression, double timeoutInSeconds, CancellationToken shutdownToken);
 }
 

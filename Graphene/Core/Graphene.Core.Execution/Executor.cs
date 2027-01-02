@@ -6,12 +6,12 @@ using Graphene.Core.Execution.Primitives;
 namespace Graphene.Core.Execution;
 
 /// <summary>
-/// Executes a single workflow run in memory by replaying execution history,
-/// driving forward orchestration steps, and applying asynchronous notifications.
+/// Executes a single workflow run in memory by replaying execution history, driving bounded advancement, and applying asynchronous notifications.
 /// </summary>
 /// <remarks>
-/// Replay, execution, and event-clearing calls must be serialized by the caller.
-/// <see cref="Shutdown"/> is safe to invoke concurrently from any thread to abort in-flight work.
+/// Callers must serialize all invocations other than <see cref="Shutdown"/>; <see cref="Shutdown"/> is thread-safe and idempotent.
+/// Returning <see cref="RunReplayStatus.Drifted"/>, <see cref="RunReplayStatus.Faulted"/>, <see cref="RunAdvancementStatus.Faulted"/>, or <see cref="RunNotificationHandlingStatus.Faulted"/> transitions the executor to <see cref="ExecutorPhase.Faulted"/>: observable properties remain readable for inspection and clean-prefix persistence, all subsequent calls other than <see cref="Shutdown"/> throw <see cref="InvalidOperationException"/>, and callers must still call <see cref="Shutdown"/> to release driver resources.
+/// On <see cref="RunAdvancementStatus.TransientlyFailed"/>, <see cref="RunReplayStatus.Drifted"/>, or any <c>Faulted</c> result, observable state and <see cref="PendingExecutionEvents"/> reflect strictly the steps or notifications that completed cleanly.
 /// </remarks>
 public sealed class WorkflowRunExecutor
 {
@@ -26,6 +26,7 @@ public sealed class WorkflowRunExecutor
     private readonly CancellationToken _shutdownToken;
     private readonly List<IExecutionEvent> _pendingExecutionEvents = [];
 
+    private volatile ExecutorPhase _phase;
     private Task? _shutdownTask;
 
     private byte[]? _previousOutcome;
@@ -35,15 +36,13 @@ public sealed class WorkflowRunExecutor
 
     public Guid? ParentRunId { get; }
 
-    public ExecutorPhase Phase { get; private set; }
+    public ExecutorPhase Phase => _phase;
 
     public RunExecutionStatus Status { get; private set; }
 
     public bool IsWaiting { get; private set; }
 
     public byte[]? Result { get; private set; }
-
-    public string? FailureMessage { get; private set; }
 
     public int InboxCursor { get; private set; }
 
@@ -69,7 +68,7 @@ public sealed class WorkflowRunExecutor
         _environment = environment;
 
         _shutdownToken = _shutdownTokenSource.Token;
-        Phase = ExecutorPhase.Replaying;
+        _phase = ExecutorPhase.Replaying;
         Status = RunExecutionStatus.Running;
     }
 
@@ -78,17 +77,23 @@ public sealed class WorkflowRunExecutor
     /// <summary>
     /// Replays a contiguous segment of historical execution events prior to completing replay.
     /// </summary>
-    public async Task ReplaySegment(IEnumerable<IExecutionEvent> executionEvents)
+    /// <returns>The replay outcome; drift or internal technical failures transition the executor to <see cref="ExecutorPhase.Faulted"/>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="executionEvents"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="executionEvents"/> contains a <see langword="null"/> element, an unsupported event type, or an event with <see langword="null"/> required fields.</exception>
+    /// <exception cref="InvalidOperationException">The executor is not in <see cref="ExecutorPhase.Replaying"/> (including <see cref="ExecutorPhase.Faulted"/>).</exception>
+    /// <exception cref="ExecutionShutdownException">The executor has shut down.</exception>
+    public async Task<RunReplayResult> ReplaySegment(IReadOnlyList<IExecutionEvent> executionEvents)
     {
-        ArgumentNullException.ThrowIfNull(executionEvents);
-
+        ValidateExecutionEvents(executionEvents);
         EnsurePhase(ExecutorPhase.Replaying);
-        await ReplaySegmentCore(executionEvents).ConfigureAwait(false);
+        return await ReplaySegmentCore(executionEvents).ConfigureAwait(false);
     }
 
     /// <summary>
     /// Marks historical replay complete and transitions the executor to <see cref="ExecutorPhase.Ready"/>.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The executor is not in <see cref="ExecutorPhase.Replaying"/> (including <see cref="ExecutorPhase.Faulted"/>).</exception>
+    /// <exception cref="ExecutionShutdownException">The executor has shut down.</exception>
     public void CompleteReplay()
     {
         // ReSharper disable once MethodSupportsCancellation
@@ -97,7 +102,7 @@ public sealed class WorkflowRunExecutor
         try
         {
             EnsurePhase(ExecutorPhase.Replaying);
-            Phase = ExecutorPhase.Ready;
+            _phase = ExecutorPhase.Ready;
         }
         finally
         {
@@ -106,14 +111,24 @@ public sealed class WorkflowRunExecutor
     }
 
     /// <summary>
-    /// Replays all historical execution events and transitions to <see cref="ExecutorPhase.Ready"/>.
+    /// Replays all historical execution events and transitions to <see cref="ExecutorPhase.Ready"/> when replay succeeds.
     /// </summary>
-    public async Task Replay(IEnumerable<IExecutionEvent> executionEvents)
+    /// <returns>The replay outcome; drift or internal technical failures transition the executor to <see cref="ExecutorPhase.Faulted"/> without transitioning to <see cref="ExecutorPhase.Ready"/>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="executionEvents"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="executionEvents"/> contains a <see langword="null"/> element, an unsupported event type, or an event with <see langword="null"/> required fields.</exception>
+    /// <exception cref="InvalidOperationException">The executor is not in <see cref="ExecutorPhase.Replaying"/> (including <see cref="ExecutorPhase.Faulted"/>).</exception>
+    /// <exception cref="ExecutionShutdownException">The executor has shut down.</exception>
+    public async Task<RunReplayResult> Replay(IReadOnlyList<IExecutionEvent> executionEvents)
     {
-        ArgumentNullException.ThrowIfNull(executionEvents);
-
+        ValidateExecutionEvents(executionEvents);
         EnsurePhase(ExecutorPhase.Replaying);
-        await ReplaySegmentCore(executionEvents).ConfigureAwait(false);
+
+        var replayResult = await ReplaySegmentCore(executionEvents).ConfigureAwait(false);
+
+        if (replayResult.Status != RunReplayStatus.Succeeded)
+        {
+            return replayResult;
+        }
 
         // ReSharper disable once MethodSupportsCancellation
         await _driverGate.WaitAsync().ConfigureAwait(false);
@@ -121,195 +136,213 @@ public sealed class WorkflowRunExecutor
         try
         {
             EnsurePhase(ExecutorPhase.Replaying);
-            Phase = ExecutorPhase.Ready;
+            _phase = ExecutorPhase.Ready;
         }
         finally
         {
             _driverGate.Release();
         }
+
+        return RunReplayResult.Succeeded();
     }
 
-    private async Task ReplaySegmentCore(IEnumerable<IExecutionEvent> executionEvents)
+    private async Task<RunReplayResult> ReplaySegmentCore(IReadOnlyList<IExecutionEvent> executionEvents)
     {
-        foreach (var executionEvent in executionEvents)
+        for (var i = 0; i < executionEvents.Count; ++i)
         {
-            ArgumentNullException.ThrowIfNull(executionEvent);
+            var executionEvent = executionEvents[i];
 
-            await SerializeDriverAccess(ExecutorPhase.Replaying, async () =>
+            var driverCallResult = await SerializeDriverAccess(ExecutorPhase.Replaying, () => ReplaySingleEvent(executionEvent)).ConfigureAwait(false);
+
+            if (!driverCallResult.IsSuccessful)
             {
-                if (Status != RunExecutionStatus.Running)
-                {
-                    throw new ExecutionDriftException(RunId, Progression, "Execution events exist after termination.");
-                }
+                return RunReplayResult.Faulted(driverCallResult.Fault!);
+            }
 
-                switch (executionEvent)
-                {
-                    case ActionInvokedExecutionEvent actionInvoked:
-                        await ReplayActionInvoked(actionInvoked).ConfigureAwait(false);
-                        break;
-
-                    case WaitExecutedExecutionEvent waitExecuted:
-                        await ReplayWaitExecuted(waitExecuted).ConfigureAwait(false);
-                        break;
-
-                    case SignalHandledExecutionEvent signalHandled:
-                        await ReplaySignalHandled(signalHandled).ConfigureAwait(false);
-                        break;
-
-                    case WaitTimeoutHandledExecutionEvent waitTimeoutHandled:
-                        ReplayWaitTimeoutHandled(waitTimeoutHandled);
-                        break;
-
-                    case ExecutionCompletedExecutionEvent:
-                        await ReplayExecutionCompleted().ConfigureAwait(false);
-                        break;
-
-                    case ExecutionFailedExecutionEvent executionFailed:
-                        await ReplayExecutionFailed(executionFailed).ConfigureAwait(false);
-                        break;
-
-                    default:
-                        throw new InvalidOperationException($"Unsupported execution event type: {executionEvent.GetType().Name}.");
-                }
-            }).ConfigureAwait(false);
+            if (driverCallResult.Value.IsDrifted)
+            {
+                return RunReplayResult.Drifted(driverCallResult.Value.DriftReason!);
+            }
         }
+
+        return RunReplayResult.Succeeded();
     }
 
-    private async Task ReplayActionInvoked(ActionInvokedExecutionEvent actionInvoked)
+    private async Task<ReplayStepResult> ReplaySingleEvent(IExecutionEvent executionEvent)
+    {
+        if (Status != RunExecutionStatus.Running)
+        {
+            return Drift("Execution events exist after termination.");
+        }
+
+        return executionEvent switch
+        {
+            ActionInvokedExecutionEvent actionInvoked => await ReplayActionInvoked(actionInvoked).ConfigureAwait(false),
+            WaitExecutedExecutionEvent waitExecuted => await ReplayWaitExecuted(waitExecuted).ConfigureAwait(false),
+            SignalHandledExecutionEvent signalHandled => await ReplaySignalHandled(signalHandled).ConfigureAwait(false),
+            WaitTimeoutHandledExecutionEvent waitTimeoutHandled => ReplayWaitTimeoutHandled(waitTimeoutHandled),
+            ExecutionCompletedExecutionEvent => await ReplayExecutionCompleted().ConfigureAwait(false),
+            _ => throw new InvalidOperationException($"Unsupported execution event type: {executionEvent.GetType().Name}.")
+        };
+    }
+
+    private async Task<ReplayStepResult> ReplayActionInvoked(ActionInvokedExecutionEvent actionInvoked)
     {
         if (IsWaiting)
         {
-            throw new ExecutionDriftException(RunId, Progression, "Encountered ActionInvoked while waiting.");
+            return Drift("Encountered ActionInvoked while waiting.");
         }
 
-        var advancement = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
+        var driverAdvancementResult = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
 
-        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Progressed)
+        switch (driverAdvancementResult.Status)
         {
-            throw new ExecutionDriftException(RunId, Progression, "Driver terminated before matching ActionInvoked.");
-        }
+            case WorkflowDriverAdvancementResult.AdvancementStatus.Progressed:
+                var command = ValidateDriverCommand(driverAdvancementResult.Command);
 
-        if (advancement.Command is not InvokeActionDriverCommand invokeAction)
-        {
-            throw new ExecutionDriftException(RunId, Progression, "Driver command does not match ActionInvoked.");
-        }
+                if (command is not InvokeActionDriverCommand invokeAction)
+                {
+                    return Drift("Driver command does not match ActionInvoked.");
+                }
 
-        if (invokeAction.ActionName != actionInvoked.ActionName)
-        {
-            throw new ExecutionDriftException(RunId, Progression, "Action name mismatch during replay.");
-        }
+                if (invokeAction.ActionName != actionInvoked.ActionName)
+                {
+                    return Drift("Action name mismatch during replay.");
+                }
 
-        if (Crc32.HashToUInt32(invokeAction.Payload) != actionInvoked.Checksum)
-        {
-            throw new ExecutionDriftException(RunId, Progression, "Action payload checksum mismatch during replay.");
-        }
+                if (Crc32.HashToUInt32(invokeAction.Payload) != actionInvoked.Checksum)
+                {
+                    return Drift("Action payload checksum mismatch during replay.");
+                }
 
-        CompleteCurrentCommand(actionInvoked.Outcome);
+                CompleteCurrentCommand(actionInvoked.Outcome);
+                return ReplayStepResult.Succeeded();
+
+            case WorkflowDriverAdvancementResult.AdvancementStatus.Completed:
+                return Drift("Driver terminated before matching ActionInvoked.");
+
+            default:
+                throw new InvalidOperationException($"Unsupported driver advancement status: {driverAdvancementResult.Status}.");
+        }
     }
 
-    private async Task ReplayWaitExecuted(WaitExecutedExecutionEvent waitExecuted)
+    private async Task<ReplayStepResult> ReplayWaitExecuted(WaitExecutedExecutionEvent waitExecuted)
     {
         if (IsWaiting)
         {
-            throw new ExecutionDriftException(RunId, Progression, "Encountered WaitExecuted while waiting.");
+            return Drift("Encountered WaitExecuted while waiting.");
         }
 
-        var advancement = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
+        var driverAdvancementResult = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
 
-        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Progressed)
+        switch (driverAdvancementResult.Status)
         {
-            throw new ExecutionDriftException(RunId, Progression, "Driver terminated before matching WaitExecuted.");
+            case WorkflowDriverAdvancementResult.AdvancementStatus.Progressed:
+                var command = ValidateDriverCommand(driverAdvancementResult.Command);
+
+                if (command is not WaitDriverCommand wait)
+                {
+                    return Drift("Driver command does not match WaitExecuted.");
+                }
+
+                var commandTimeout = CoerceTimeout(wait.TimeoutInSeconds);
+                var recordedTimeout = CoerceTimeout(waitExecuted.TimeoutInSeconds);
+
+                if (!TimeoutsMatch(commandTimeout, recordedTimeout))
+                {
+                    return Drift("Wait timeout duration mismatch during replay.");
+                }
+
+                var waitConditionSatisfied = await _driver.EvaluateWaitCondition().ConfigureAwait(false);
+
+                if (waitExecuted.DidWait && !waitConditionSatisfied)
+                {
+                    _currentCommand = wait;
+                    IsWaiting = true;
+                    return ReplayStepResult.Succeeded();
+                }
+
+                if (!waitExecuted.DidWait && waitConditionSatisfied)
+                {
+                    var waitOutcome = SerializeValue(true);
+                    CompleteCurrentCommand(waitOutcome);
+                    return ReplayStepResult.Succeeded();
+                }
+
+                return Drift("Wait condition state mismatch during replay.");
+
+            case WorkflowDriverAdvancementResult.AdvancementStatus.Completed:
+                return Drift("Driver terminated before matching WaitExecuted.");
+
+            default:
+                throw new InvalidOperationException($"Unsupported driver advancement status: {driverAdvancementResult.Status}.");
         }
-
-        if (advancement.Command is not WaitDriverCommand wait)
-        {
-            throw new ExecutionDriftException(RunId, Progression, "Driver command does not match WaitExecuted.");
-        }
-
-        var commandTimeout = CoerceTimeout(wait.TimeoutInSeconds);
-        var recordedTimeout = CoerceTimeout(waitExecuted.TimeoutInSeconds);
-
-        if (!TimeoutsMatch(commandTimeout, recordedTimeout))
-        {
-            throw new ExecutionDriftException(RunId, Progression, "Wait timeout duration mismatch during replay.");
-        }
-
-        var waitConditionSatisfied = await _driver.EvaluateWaitCondition().ConfigureAwait(false);
-
-        if (waitExecuted.DidWait && !waitConditionSatisfied)
-        {
-            _currentCommand = wait;
-            IsWaiting = true;
-            return;
-        }
-
-        if (!waitExecuted.DidWait && waitConditionSatisfied)
-        {
-            CompleteCurrentCommand(_valueSerializer.Serialize(true));
-            return;
-        }
-
-        throw new ExecutionDriftException(RunId, Progression, "Wait condition state mismatch during replay.");
     }
 
-    private async Task ReplaySignalHandled(SignalHandledExecutionEvent signalHandled)
+    private async Task<ReplayStepResult> ReplaySignalHandled(SignalHandledExecutionEvent signalHandled)
     {
         await _driver.InvokeSignalHandler(signalHandled.Channel, signalHandled.Payload).ConfigureAwait(false);
 
+        byte[]? waitOutcome = null;
+
         if (IsWaiting && await _driver.EvaluateWaitCondition().ConfigureAwait(false))
         {
-            CompleteCurrentCommand(_valueSerializer.Serialize(true));
+            waitOutcome = SerializeValue(true);
+        }
+
+        if (waitOutcome is not null)
+        {
+            CompleteCurrentCommand(waitOutcome);
             IsWaiting = false;
         }
 
         ++InboxCursor;
+        return ReplayStepResult.Succeeded();
     }
 
-    private void ReplayWaitTimeoutHandled(WaitTimeoutHandledExecutionEvent waitTimeoutHandled)
+    private ReplayStepResult ReplayWaitTimeoutHandled(WaitTimeoutHandledExecutionEvent waitTimeoutHandled)
     {
+        byte[]? waitOutcome = null;
+
         if (IsWaiting && waitTimeoutHandled.Progression == Progression)
         {
-            CompleteCurrentCommand(_valueSerializer.Serialize(false));
+            waitOutcome = SerializeValue(false);
+        }
+
+        if (waitOutcome is not null)
+        {
+            CompleteCurrentCommand(waitOutcome);
             IsWaiting = false;
         }
 
         ++InboxCursor;
+        return ReplayStepResult.Succeeded();
     }
 
-    private async Task ReplayExecutionCompleted()
+    private async Task<ReplayStepResult> ReplayExecutionCompleted()
     {
         if (IsWaiting)
         {
-            throw new ExecutionDriftException(RunId, Progression, "Encountered ExecutionCompleted while waiting.");
+            return Drift("Encountered ExecutionCompleted while waiting.");
         }
 
-        var advancement = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
+        var driverAdvancementResult = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
 
-        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Completed)
+        switch (driverAdvancementResult.Status)
         {
-            throw new ExecutionDriftException(RunId, Progression, "Driver did not complete as recorded.");
+            case WorkflowDriverAdvancementResult.AdvancementStatus.Progressed:
+                ValidateDriverCommand(driverAdvancementResult.Command);
+                return Drift("Driver did not complete as recorded.");
+
+            case WorkflowDriverAdvancementResult.AdvancementStatus.Completed:
+                var runResult = await _driver.RetrieveResult().ConfigureAwait(false) ?? throw new InvalidOperationException("Workflow driver returned a null result.");
+                Result = runResult;
+                Status = RunExecutionStatus.Completed;
+                return ReplayStepResult.Succeeded();
+
+            default:
+                throw new InvalidOperationException($"Unsupported driver advancement status: {driverAdvancementResult.Status}.");
         }
-
-        Result = await _driver.RetrieveResult().ConfigureAwait(false);
-        Status = RunExecutionStatus.Completed;
-    }
-
-    private async Task ReplayExecutionFailed(ExecutionFailedExecutionEvent executionFailed)
-    {
-        if (IsWaiting)
-        {
-            throw new ExecutionDriftException(RunId, Progression, "Encountered ExecutionFailed while waiting.");
-        }
-
-        var advancement = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
-
-        if (advancement.Status != WorkflowDriverAdvancement.AdvancementStatus.Failed)
-        {
-            throw new ExecutionDriftException(RunId, Progression, "Driver did not fail as recorded.");
-        }
-
-        FailureMessage = executionFailed.FailureMessage;
-        Status = RunExecutionStatus.Failed;
     }
 
     #endregion
@@ -317,170 +350,193 @@ public sealed class WorkflowRunExecutor
     #region Advance
 
     /// <summary>
-    /// Advances orchestration execution up to <paramref name="maxAdvancements"/> steps,
-    /// an unsatisfied wait, workflow termination, or a transient environment failure.
+    /// Advances orchestration execution up to <paramref name="maxAdvancements"/> steps, an unsatisfied wait, run completion, a transient environmental failure, or an internal technical failure.
     /// </summary>
-    public async Task<RunAdvancement> Advance(int maxAdvancements)
+    /// <returns>The advancement outcome and the number of steps completed cleanly during this call.</returns>
+    /// <exception cref="ArgumentOutOfRangeException"><paramref name="maxAdvancements"/> is zero or negative.</exception>
+    /// <exception cref="InvalidOperationException">The executor is not in <see cref="ExecutorPhase.Ready"/> (including <see cref="ExecutorPhase.Faulted"/>).</exception>
+    /// <exception cref="ExecutionShutdownException">The executor has shut down or shuts down during execution.</exception>
+    public async Task<RunAdvancementResult> Advance(int maxAdvancements)
     {
         ArgumentOutOfRangeException.ThrowIfNegativeOrZero(maxAdvancements);
-
         EnsurePhase(ExecutorPhase.Ready);
 
         if (Status == RunExecutionStatus.Completed)
         {
-            return RunAdvancement.Completed(0);
-        }
-
-        if (Status == RunExecutionStatus.Failed)
-        {
-            return RunAdvancement.Failed(0);
+            return RunAdvancementResult.Completed(0);
         }
 
         var baseline = _pendingExecutionEvents.Count;
-        var doneAdvancements = 0;
+        var advancedCount = 0;
 
-        while (doneAdvancements < maxAdvancements)
+        while (advancedCount < maxAdvancements)
         {
-            var (status, transientFailure) = await AdvanceOne().ConfigureAwait(false);
-            doneAdvancements = _pendingExecutionEvents.Count - baseline;
+            var stepResult = await AdvanceOne().ConfigureAwait(false);
+            advancedCount = _pendingExecutionEvents.Count - baseline;
 
-            switch (status)
+            switch (stepResult.Status)
             {
                 case RunAdvancementStatus.Progressible:
                     break;
 
                 case RunAdvancementStatus.Waiting:
-                    return RunAdvancement.Waiting(doneAdvancements);
+                    return RunAdvancementResult.Waiting(advancedCount);
 
                 case RunAdvancementStatus.Completed:
-                    return RunAdvancement.Completed(doneAdvancements);
-
-                case RunAdvancementStatus.Failed:
-                    return RunAdvancement.Failed(doneAdvancements);
+                    return RunAdvancementResult.Completed(advancedCount);
 
                 case RunAdvancementStatus.TransientlyFailed:
-                    return RunAdvancement.TransientlyFailed(doneAdvancements, transientFailure ?? "Environment invocation failed transiently.");
+                    return RunAdvancementResult.TransientlyFailed(advancedCount, stepResult.TransientFailure!);
+
+                case RunAdvancementStatus.Faulted:
+                    return RunAdvancementResult.Faulted(advancedCount, stepResult.Fault!);
             }
         }
 
-        return RunAdvancement.Progressible(doneAdvancements);
+        return RunAdvancementResult.Progressible(advancedCount);
     }
 
-    private async Task<(RunAdvancementStatus Status, string? TransientFailure)> AdvanceOne()
+    private async Task<AdvanceStepResult> AdvanceOne()
     {
         if (IsWaiting)
         {
-            return (RunAdvancementStatus.Waiting, null);
+            return AdvanceStepResult.Waiting();
         }
 
         if (_currentCommand is null)
         {
-            var terminalStatus = await SerializeDriverAccess(ExecutorPhase.Ready, async () =>
+            var driverCallResult = await SerializeDriverAccess(ExecutorPhase.Ready, async () =>
             {
-                var advancement = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
+                var driverAdvancementResult = await _driver.Advance(_previousOutcome).ConfigureAwait(false);
 
-                switch (advancement.Status)
+                switch (driverAdvancementResult.Status)
                 {
-                    case WorkflowDriverAdvancement.AdvancementStatus.Progressed:
-                        _currentCommand = advancement.Command ?? throw new InvalidOperationException("Driver returned Progressed with a null command.");
-                        return (RunAdvancementStatus?)null;
+                    case WorkflowDriverAdvancementResult.AdvancementStatus.Progressed:
+                        _currentCommand = ValidateDriverCommand(driverAdvancementResult.Command);
+                        return false;
 
-                    case WorkflowDriverAdvancement.AdvancementStatus.Completed:
-                        Result = await _driver.RetrieveResult().ConfigureAwait(false);
+                    case WorkflowDriverAdvancementResult.AdvancementStatus.Completed:
+                        var runResult = await _driver.RetrieveResult().ConfigureAwait(false) ?? throw new InvalidOperationException("Workflow driver returned a null result.");
+                        Result = runResult;
                         Status = RunExecutionStatus.Completed;
                         _pendingExecutionEvents.Add(new ExecutionCompletedExecutionEvent());
-                        return RunAdvancementStatus.Completed;
-
-                    case WorkflowDriverAdvancement.AdvancementStatus.Failed:
-                        var failureMessage = advancement.Failure?.Message ?? "Workflow failed without an exception.";
-                        FailureMessage = failureMessage;
-                        Status = RunExecutionStatus.Failed;
-                        _pendingExecutionEvents.Add(new ExecutionFailedExecutionEvent
-                        {
-                            FailureMessage = failureMessage
-                        });
-                        return RunAdvancementStatus.Failed;
+                        return true;
 
                     default:
-                        throw new InvalidOperationException($"Unsupported driver advancement status: {advancement.Status}.");
+                        throw new InvalidOperationException($"Unsupported driver advancement status: {driverAdvancementResult.Status}.");
                 }
             }).ConfigureAwait(false);
 
-            if (terminalStatus.HasValue)
+            if (!driverCallResult.IsSuccessful)
             {
-                return (terminalStatus.Value, null);
+                return AdvanceStepResult.Faulted(driverCallResult.Fault!);
+            }
+
+            if (driverCallResult.Value)
+            {
+                return AdvanceStepResult.Completed();
             }
         }
 
         switch (_currentCommand)
         {
             case InvokeActionDriverCommand invokeAction:
-                ActionInvocationResult actionResult;
+                ActionInvocationResult actionInvocationResult;
 
                 try
                 {
-                    actionResult = await _environment.InvokeAction(invokeAction.ActionName, invokeAction.Payload, _shutdownToken).ConfigureAwait(false);
+                    actionInvocationResult = await _environment.InvokeAction(invokeAction.ActionName, invokeAction.Payload, _shutdownToken).ConfigureAwait(false);
                 }
                 catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
                 {
                     throw new ExecutionShutdownException();
                 }
-
-                if (!actionResult.IsSuccessful)
+                catch (Exception exception) when (IsCatchableFault(exception))
                 {
-                    return (RunAdvancementStatus.TransientlyFailed, actionResult.FailureMessage ?? "Action invocation failed transiently.");
+                    await FaultOrThrowIfShutDown().ConfigureAwait(false);
+                    return AdvanceStepResult.Faulted(exception);
                 }
 
-                if (actionResult.Outcome is null)
+                if (_phase == ExecutorPhase.ShutDown)
                 {
-                    await FaultSynchronized().ConfigureAwait(false);
-                    throw new InvalidOperationException("Environment returned a successful action result with a null outcome.");
+                    throw new ExecutionShutdownException();
                 }
 
-                CompleteCurrentCommand(actionResult.Outcome);
+                if (!actionInvocationResult.IsSuccessful)
+                {
+                    return AdvanceStepResult.TransientlyFailed(actionInvocationResult.FailureMessage ?? "Action invocation failed transiently.");
+                }
+
+                if (actionInvocationResult.Outcome is null)
+                {
+                    var fault = new InvalidOperationException("Execution environment returned a successful action invocation result with a null outcome.");
+                    await FaultOrThrowIfShutDown().ConfigureAwait(false);
+                    return AdvanceStepResult.Faulted(fault);
+                }
+
+                CompleteCurrentCommand(actionInvocationResult.Outcome);
 
                 _pendingExecutionEvents.Add(new ActionInvokedExecutionEvent
                 {
                     ActionName = invokeAction.ActionName,
-                    Outcome = actionResult.Outcome,
+                    Outcome = actionInvocationResult.Outcome,
                     Checksum = Crc32.HashToUInt32(invokeAction.Payload)
                 });
 
-                return (RunAdvancementStatus.Progressible, null);
+                return AdvanceStepResult.Progressible();
 
             case WaitDriverCommand wait:
                 var timeoutInSeconds = CoerceTimeout(wait.TimeoutInSeconds);
 
-                var waitConditionSatisfied = await SerializeDriverAccess(ExecutorPhase.Ready, () => _driver.EvaluateWaitCondition()).ConfigureAwait(false);
-
-                if (waitConditionSatisfied)
+                var driverCallResult = await SerializeDriverAccess(ExecutorPhase.Ready, async () =>
                 {
-                    CompleteCurrentCommand(_valueSerializer.Serialize(true));
+                    var waitConditionSatisfied = await _driver.EvaluateWaitCondition().ConfigureAwait(false);
+                    return waitConditionSatisfied ? SerializeValue(true) : null;
+                }).ConfigureAwait(false);
+
+                if (!driverCallResult.IsSuccessful)
+                {
+                    return AdvanceStepResult.Faulted(driverCallResult.Fault!);
+                }
+
+                if (driverCallResult.Value is { } waitOutcome)
+                {
+                    CompleteCurrentCommand(waitOutcome);
                     _pendingExecutionEvents.Add(new WaitExecutedExecutionEvent
                     {
                         DidWait = false,
                         TimeoutInSeconds = timeoutInSeconds
                     });
 
-                    return (RunAdvancementStatus.Progressible, null);
+                    return AdvanceStepResult.Progressible();
                 }
 
                 if (timeoutInSeconds.HasValue)
                 {
-                    WaitTimeoutRegistrationResult registrationResult;
+                    WaitTimeoutRegistrationResult timeoutRegistrationResult;
 
                     try
                     {
-                        registrationResult = await _environment.RegisterWaitTimeout(RunId, Progression, timeoutInSeconds.Value, _shutdownToken).ConfigureAwait(false);
+                        timeoutRegistrationResult = await _environment.RegisterWaitTimeout(RunId, Progression, timeoutInSeconds.Value, _shutdownToken).ConfigureAwait(false);
                     }
                     catch (OperationCanceledException) when (_shutdownToken.IsCancellationRequested)
                     {
                         throw new ExecutionShutdownException();
                     }
-
-                    if (!registrationResult.IsSuccessful)
+                    catch (Exception exception) when (IsCatchableFault(exception))
                     {
-                        return (RunAdvancementStatus.TransientlyFailed, registrationResult.FailureMessage ?? "Wait timeout registration failed transiently.");
+                        await FaultOrThrowIfShutDown().ConfigureAwait(false);
+                        return AdvanceStepResult.Faulted(exception);
+                    }
+
+                    if (_phase == ExecutorPhase.ShutDown)
+                    {
+                        throw new ExecutionShutdownException();
+                    }
+
+                    if (!timeoutRegistrationResult.IsSuccessful)
+                    {
+                        return AdvanceStepResult.TransientlyFailed(timeoutRegistrationResult.FailureMessage ?? "Wait timeout registration failed transiently.");
                     }
                 }
 
@@ -491,11 +547,12 @@ public sealed class WorkflowRunExecutor
                     TimeoutInSeconds = timeoutInSeconds
                 });
 
-                return (RunAdvancementStatus.Waiting, null);
+                return AdvanceStepResult.Waiting();
 
             default:
-                await FaultSynchronized().ConfigureAwait(false);
-                throw new InvalidOperationException($"Unsupported driver command type: {_currentCommand?.GetType().Name ?? "null"}.");
+                var unsupportedCommandFault = new InvalidOperationException($"Unsupported driver command type: {_currentCommand?.GetType().Name ?? "null"}.");
+                await FaultOrThrowIfShutDown().ConfigureAwait(false);
+                return AdvanceStepResult.Faulted(unsupportedCommandFault);
         }
     }
 
@@ -506,10 +563,14 @@ public sealed class WorkflowRunExecutor
     /// <summary>
     /// Processes an ordered slice of notifications against the current workflow state without external side effects.
     /// </summary>
-    public async Task HandleNotifications(IEnumerable<INotification> notifications)
+    /// <returns>The notification handling outcome; internal technical failures transition the executor to <see cref="ExecutorPhase.Faulted"/>.</returns>
+    /// <exception cref="ArgumentNullException"><paramref name="notifications"/> is <see langword="null"/>.</exception>
+    /// <exception cref="ArgumentException"><paramref name="notifications"/> contains a <see langword="null"/> element, an unsupported notification type, or a notification with <see langword="null"/> required fields.</exception>
+    /// <exception cref="InvalidOperationException">The executor is not in <see cref="ExecutorPhase.Ready"/> (including <see cref="ExecutorPhase.Faulted"/>), or <see cref="Status"/> is not <see cref="RunExecutionStatus.Running"/>.</exception>
+    /// <exception cref="ExecutionShutdownException">The executor has shut down.</exception>
+    public async Task<RunNotificationHandlingResult> HandleNotifications(IReadOnlyList<INotification> notifications)
     {
-        ArgumentNullException.ThrowIfNull(notifications);
-
+        ValidateNotifications(notifications);
         EnsurePhase(ExecutorPhase.Ready);
 
         if (Status != RunExecutionStatus.Running)
@@ -517,19 +578,25 @@ public sealed class WorkflowRunExecutor
             throw new InvalidOperationException($"Cannot handle notifications when run status is {Status}.");
         }
 
-        foreach (var notification in notifications)
+        for (var i = 0; i < notifications.Count; ++i)
         {
-            ArgumentNullException.ThrowIfNull(notification);
+            var notification = notifications[i];
 
-            await SerializeDriverAccess(ExecutorPhase.Ready, async () =>
+            var driverCallResult = await SerializeDriverAccess(ExecutorPhase.Ready, () => HandleSingleNotification(notification)).ConfigureAwait(false);
+
+            if (!driverCallResult.IsSuccessful)
             {
-                await HandleSingleNotification(notification).ConfigureAwait(false);
-            }).ConfigureAwait(false);
+                return RunNotificationHandlingResult.Faulted(driverCallResult.Fault!);
+            }
         }
+
+        return RunNotificationHandlingResult.Succeeded();
     }
 
     private async Task HandleSingleNotification(INotification notification)
     {
+        byte[]? waitOutcome = null;
+
         switch (notification)
         {
             case SignalNotification signal:
@@ -537,7 +604,12 @@ public sealed class WorkflowRunExecutor
 
                 if (IsWaiting && await _driver.EvaluateWaitCondition().ConfigureAwait(false))
                 {
-                    CompleteCurrentCommand(_valueSerializer.Serialize(true));
+                    waitOutcome = SerializeValue(true);
+                }
+
+                if (waitOutcome is not null)
+                {
+                    CompleteCurrentCommand(waitOutcome);
                     IsWaiting = false;
                 }
 
@@ -552,7 +624,12 @@ public sealed class WorkflowRunExecutor
             case WaitTimeoutNotification waitTimeout:
                 if (IsWaiting && Progression == waitTimeout.Progression)
                 {
-                    CompleteCurrentCommand(_valueSerializer.Serialize(false));
+                    waitOutcome = SerializeValue(false);
+                }
+
+                if (waitOutcome is not null)
+                {
+                    CompleteCurrentCommand(waitOutcome);
                     IsWaiting = false;
                 }
 
@@ -575,17 +652,28 @@ public sealed class WorkflowRunExecutor
     #region Lifecycle & Helpers
 
     /// <summary>
-    /// Clears accumulated uncommitted events after the caller successfully commits them to persistent storage.
+    /// Clears accumulated uncommitted events after the caller persists them.
     /// </summary>
+    /// <exception cref="InvalidOperationException">The executor is not in <see cref="ExecutorPhase.Ready"/> (including <see cref="ExecutorPhase.Faulted"/>).</exception>
+    /// <exception cref="ExecutionShutdownException">The executor has shut down.</exception>
     public void ClearPendingExecutionEvents()
     {
-        EnsurePhase(ExecutorPhase.Ready);
-        _pendingExecutionEvents.Clear();
+        // ReSharper disable once MethodSupportsCancellation
+        _driverGate.Wait();
+
+        try
+        {
+            EnsurePhase(ExecutorPhase.Ready);
+            _pendingExecutionEvents.Clear();
+        }
+        finally
+        {
+            _driverGate.Release();
+        }
     }
 
     /// <summary>
-    /// Transitions the executor to <see cref="ExecutorPhase.ShutDown"/>, cancels in-flight environment requests,
-    /// and shuts down the underlying workflow driver. Safe to invoke concurrently and idempotently.
+    /// Transitions the executor to <see cref="ExecutorPhase.ShutDown"/>, cancels in-flight environment calls, and shuts down the underlying workflow driver. Safe to invoke concurrently and idempotently.
     /// </summary>
     public async Task Shutdown()
     {
@@ -602,7 +690,7 @@ public sealed class WorkflowRunExecutor
             }
             else
             {
-                Phase = ExecutorPhase.ShutDown;
+                _phase = ExecutorPhase.ShutDown;
                 shutdownTask = ShutdownCore();
                 _shutdownTask = shutdownTask;
             }
@@ -617,8 +705,14 @@ public sealed class WorkflowRunExecutor
 
     private async Task ShutdownCore()
     {
-        await _shutdownTokenSource.CancelAsync().ConfigureAwait(false);
-        await _driver.Shutdown().ConfigureAwait(false);
+        try
+        {
+            await _shutdownTokenSource.CancelAsync().ConfigureAwait(false);
+        }
+        finally
+        {
+            await _driver.Shutdown().ConfigureAwait(false);
+        }
     }
 
     private void CompleteCurrentCommand(byte[] outcome)
@@ -628,7 +722,13 @@ public sealed class WorkflowRunExecutor
         ++Progression;
     }
 
-    private async Task SerializeDriverAccess(ExecutorPhase expectedPhase, Func<Task> action)
+    private ReplayStepResult Drift(string driftReason)
+    {
+        FaultUnsafe();
+        return ReplayStepResult.Drifted(driftReason);
+    }
+
+    private async Task<DriverCallResult> SerializeDriverAccess(ExecutorPhase expectedPhase, Func<Task> action)
     {
         // ReSharper disable once MethodSupportsCancellation
         await _driverGate.WaitAsync().ConfigureAwait(false);
@@ -636,16 +736,17 @@ public sealed class WorkflowRunExecutor
         try
         {
             EnsurePhase(expectedPhase);
-            await action().ConfigureAwait(false);
-        }
-        catch (ExecutionShutdownException)
-        {
-            throw;
-        }
-        catch
-        {
-            FaultUnsafe();
-            throw;
+
+            try
+            {
+                await action().ConfigureAwait(false);
+                return DriverCallResult.Succeeded();
+            }
+            catch (Exception exception) when (IsCatchableFault(exception))
+            {
+                FaultUnsafe();
+                return DriverCallResult.Faulted(exception);
+            }
         }
         finally
         {
@@ -653,7 +754,7 @@ public sealed class WorkflowRunExecutor
         }
     }
 
-    private async Task<TValue> SerializeDriverAccess<TValue>(ExecutorPhase expectedPhase, Func<Task<TValue>> action)
+    private async Task<DriverCallResult<TValue>> SerializeDriverAccess<TValue>(ExecutorPhase expectedPhase, Func<Task<TValue>> action)
     {
         // ReSharper disable once MethodSupportsCancellation
         await _driverGate.WaitAsync().ConfigureAwait(false);
@@ -661,16 +762,17 @@ public sealed class WorkflowRunExecutor
         try
         {
             EnsurePhase(expectedPhase);
-            return await action().ConfigureAwait(false);
-        }
-        catch (ExecutionShutdownException)
-        {
-            throw;
-        }
-        catch
-        {
-            FaultUnsafe();
-            throw;
+
+            try
+            {
+                var value = await action().ConfigureAwait(false);
+                return DriverCallResult<TValue>.Succeeded(value);
+            }
+            catch (Exception exception) when (IsCatchableFault(exception))
+            {
+                FaultUnsafe();
+                return DriverCallResult<TValue>.Faulted(exception);
+            }
         }
         finally
         {
@@ -678,14 +780,19 @@ public sealed class WorkflowRunExecutor
         }
     }
 
-    private async Task FaultSynchronized()
+    private async Task FaultOrThrowIfShutDown()
     {
         // ReSharper disable once MethodSupportsCancellation
         await _driverGate.WaitAsync().ConfigureAwait(false);
 
         try
         {
-            FaultUnsafe();
+            if (_phase == ExecutorPhase.ShutDown)
+            {
+                throw new ExecutionShutdownException();
+            }
+
+            _phase = ExecutorPhase.Faulted;
         }
         finally
         {
@@ -695,27 +802,158 @@ public sealed class WorkflowRunExecutor
 
     private void FaultUnsafe()
     {
-        if (Phase != ExecutorPhase.ShutDown)
+        if (_phase != ExecutorPhase.ShutDown)
         {
-            Phase = ExecutorPhase.Faulted;
+            _phase = ExecutorPhase.Faulted;
         }
     }
 
     private void EnsurePhase(ExecutorPhase expectedPhase)
     {
-        if (Phase == expectedPhase)
+        var phase = _phase;
+
+        if (phase == expectedPhase)
         {
             return;
         }
 
-        throw Phase switch
+        throw phase switch
         {
             ExecutorPhase.ShutDown => new ExecutionShutdownException(),
             ExecutorPhase.Faulted => new InvalidOperationException("The workflow run executor is faulted."),
             ExecutorPhase.Replaying => new InvalidOperationException("Replay must be completed before executing."),
             ExecutorPhase.Ready => new InvalidOperationException("Replay has already completed."),
-            _ => new InvalidOperationException($"Unexpected executor phase: {Phase}.")
+            _ => new InvalidOperationException($"Unexpected executor phase: {phase}.")
         };
+    }
+
+    private byte[] SerializeValue<TValue>(TValue value)
+    {
+        return _valueSerializer.Serialize(value) ?? throw new InvalidOperationException($"Value serializer returned null for {typeof(TValue).Name}.");
+    }
+
+    private static bool IsCatchableFault(Exception exception)
+    {
+        return exception is not OutOfMemoryException;
+    }
+
+    private static IDriverCommand ValidateDriverCommand(IDriverCommand? command)
+    {
+        if (command is null)
+        {
+            throw new InvalidOperationException("Workflow driver returned Progressed with a null command.");
+        }
+
+        switch (command)
+        {
+            case InvokeActionDriverCommand invokeAction:
+                if (invokeAction.ActionName is null)
+                {
+                    throw new InvalidOperationException("Workflow driver returned InvokeActionDriverCommand with a null ActionName.");
+                }
+
+                if (invokeAction.Payload is null)
+                {
+                    throw new InvalidOperationException("Workflow driver returned InvokeActionDriverCommand with a null Payload.");
+                }
+
+                return invokeAction;
+
+            case WaitDriverCommand wait:
+                return wait;
+
+            default:
+                throw new InvalidOperationException($"Unsupported driver command type: {command.GetType().Name}.");
+        }
+    }
+
+    private static void ValidateExecutionEvents(IReadOnlyList<IExecutionEvent> executionEvents)
+    {
+        ArgumentNullException.ThrowIfNull(executionEvents);
+
+        for (var i = 0; i < executionEvents.Count; ++i)
+        {
+            var executionEvent = executionEvents[i];
+
+            if (executionEvent is null)
+            {
+                throw new ArgumentException($"Execution event at index {i} is null.", nameof(executionEvents));
+            }
+
+            switch (executionEvent)
+            {
+                case ActionInvokedExecutionEvent actionInvoked:
+                    if (actionInvoked.ActionName is null)
+                    {
+                        throw new ArgumentException($"ActionInvokedExecutionEvent at index {i} has a null ActionName.", nameof(executionEvents));
+                    }
+
+                    if (actionInvoked.Outcome is null)
+                    {
+                        throw new ArgumentException($"ActionInvokedExecutionEvent at index {i} has a null Outcome.", nameof(executionEvents));
+                    }
+
+                    break;
+
+                case SignalHandledExecutionEvent signalHandled:
+                    if (signalHandled.Channel is null)
+                    {
+                        throw new ArgumentException($"SignalHandledExecutionEvent at index {i} has a null Channel.", nameof(executionEvents));
+                    }
+
+                    if (signalHandled.Payload is null)
+                    {
+                        throw new ArgumentException($"SignalHandledExecutionEvent at index {i} has a null Payload.", nameof(executionEvents));
+                    }
+
+                    break;
+
+                case WaitExecutedExecutionEvent:
+                case WaitTimeoutHandledExecutionEvent:
+                case ExecutionCompletedExecutionEvent:
+                    break;
+
+                default:
+                    throw new ArgumentException($"Unsupported execution event type at index {i}: {executionEvent.GetType().Name}.", nameof(executionEvents));
+            }
+        }
+    }
+
+    private static void ValidateNotifications(IReadOnlyList<INotification> notifications)
+    {
+        ArgumentNullException.ThrowIfNull(notifications);
+
+        for (var i = 0; i < notifications.Count; ++i)
+        {
+            var notification = notifications[i];
+
+            if (notification is null)
+            {
+                throw new ArgumentException($"Notification at index {i} is null.", nameof(notifications));
+            }
+
+            switch (notification)
+            {
+                case SignalNotification signal:
+                    if (signal.Channel is null)
+                    {
+                        throw new ArgumentException($"SignalNotification at index {i} has a null Channel.", nameof(notifications));
+                    }
+
+                    if (signal.Payload is null)
+                    {
+                        throw new ArgumentException($"SignalNotification at index {i} has a null Payload.", nameof(notifications));
+                    }
+
+                    break;
+
+                case WaitTimeoutNotification:
+                    break;
+
+                default:
+                    throw new ArgumentException($"Unsupported notification type at index {i}: {notification.GetType().Name}.", nameof(notifications));
+            }
+        }
     }
 
     private static double? CoerceTimeout(double? value)
@@ -739,6 +977,119 @@ public sealed class WorkflowRunExecutor
     }
 
     #endregion
+
+    private readonly struct DriverCallResult
+    {
+        public readonly bool IsSuccessful;
+
+        public readonly Exception? Fault;
+
+        private DriverCallResult(bool isSuccessful, Exception? fault)
+        {
+            IsSuccessful = isSuccessful;
+            Fault = fault;
+        }
+
+        public static DriverCallResult Succeeded()
+        {
+            return new DriverCallResult(true, null);
+        }
+
+        public static DriverCallResult Faulted(Exception fault)
+        {
+            return new DriverCallResult(false, fault);
+        }
+    }
+
+    private readonly struct DriverCallResult<TValue>
+    {
+        public readonly bool IsSuccessful;
+
+        public readonly TValue? Value;
+
+        public readonly Exception? Fault;
+
+        private DriverCallResult(bool isSuccessful, TValue? value, Exception? fault)
+        {
+            IsSuccessful = isSuccessful;
+            Value = value;
+            Fault = fault;
+        }
+
+        public static DriverCallResult<TValue> Succeeded(TValue value)
+        {
+            return new DriverCallResult<TValue>(true, value, null);
+        }
+
+        public static DriverCallResult<TValue> Faulted(Exception fault)
+        {
+            return new DriverCallResult<TValue>(false, default, fault);
+        }
+    }
+
+    private readonly struct ReplayStepResult
+    {
+        public readonly bool IsDrifted;
+
+        public readonly string? DriftReason;
+
+        private ReplayStepResult(bool isDrifted, string? driftReason)
+        {
+            IsDrifted = isDrifted;
+            DriftReason = driftReason;
+        }
+
+        public static ReplayStepResult Succeeded()
+        {
+            return new ReplayStepResult(false, null);
+        }
+
+        public static ReplayStepResult Drifted(string driftReason)
+        {
+            return new ReplayStepResult(true, driftReason);
+        }
+    }
+
+    private readonly struct AdvanceStepResult
+    {
+        public readonly RunAdvancementStatus Status;
+
+        public readonly string? TransientFailure;
+
+        public readonly Exception? Fault;
+
+        private AdvanceStepResult(RunAdvancementStatus status, string? transientFailure, Exception? fault)
+        {
+            Status = status;
+            TransientFailure = transientFailure;
+            Fault = fault;
+        }
+
+        public static AdvanceStepResult Progressible()
+        {
+            return new AdvanceStepResult(RunAdvancementStatus.Progressible, null, null);
+        }
+
+        public static AdvanceStepResult Waiting()
+        {
+            return new AdvanceStepResult(RunAdvancementStatus.Waiting, null, null);
+        }
+
+        public static AdvanceStepResult Completed()
+        {
+            return new AdvanceStepResult(RunAdvancementStatus.Completed, null, null);
+        }
+
+        public static AdvanceStepResult TransientlyFailed(string transientFailure)
+        {
+            return new AdvanceStepResult(RunAdvancementStatus.TransientlyFailed, transientFailure, null);
+        }
+
+        public static AdvanceStepResult Faulted(Exception fault)
+        {
+            return new AdvanceStepResult(RunAdvancementStatus.Faulted, null, fault);
+        }
+    }
 }
 
 /// <summary>
@@ -758,63 +1109,153 @@ public enum ExecutorPhase
 public enum RunExecutionStatus
 {
     Running,
-    Completed,
-    Failed
+    Completed
 }
 
 /// <summary>
-/// Outcome classification of an <see cref="WorkflowRunExecutor.Advance"/> invocation.
+/// Outcome classification of a <see cref="WorkflowRunExecutor.ReplaySegment"/> or <see cref="WorkflowRunExecutor.Replay"/> invocation.
+/// </summary>
+public enum RunReplayStatus
+{
+    Succeeded,
+    Drifted,
+    Faulted
+}
+
+/// <summary>
+/// Represents the result of a <see cref="WorkflowRunExecutor.ReplaySegment"/> or <see cref="WorkflowRunExecutor.Replay"/> call.
+/// </summary>
+public readonly struct RunReplayResult
+{
+    public readonly RunReplayStatus Status;
+
+    public readonly string? DriftReason;
+
+    public readonly Exception? Fault;
+
+    private RunReplayResult(RunReplayStatus status, string? driftReason, Exception? fault)
+    {
+        Status = status;
+        DriftReason = driftReason;
+        Fault = fault;
+    }
+
+    public static RunReplayResult Succeeded()
+    {
+        return new RunReplayResult(RunReplayStatus.Succeeded, null, null);
+    }
+
+    public static RunReplayResult Drifted(string driftReason)
+    {
+        ArgumentNullException.ThrowIfNull(driftReason);
+        return new RunReplayResult(RunReplayStatus.Drifted, driftReason, null);
+    }
+
+    public static RunReplayResult Faulted(Exception fault)
+    {
+        ArgumentNullException.ThrowIfNull(fault);
+        return new RunReplayResult(RunReplayStatus.Faulted, null, fault);
+    }
+}
+
+/// <summary>
+/// Outcome classification of a <see cref="WorkflowRunExecutor.Advance"/> invocation.
 /// </summary>
 public enum RunAdvancementStatus
 {
     Progressible,
     Waiting,
     Completed,
-    Failed,
-    TransientlyFailed
+    TransientlyFailed,
+    Faulted
 }
 
 /// <summary>
 /// Summarizes one bounded <see cref="WorkflowRunExecutor.Advance"/> call.
 /// </summary>
-public readonly struct RunAdvancement
+public readonly struct RunAdvancementResult
 {
     public readonly RunAdvancementStatus Status;
 
-    public readonly int DoneAdvancements;
+    public readonly int AdvancedCount;
 
     public readonly string? TransientFailure;
 
-    private RunAdvancement(RunAdvancementStatus status, int doneAdvancements, string? transientFailure)
+    public readonly Exception? Fault;
+
+    private RunAdvancementResult(RunAdvancementStatus status, int advancedCount, string? transientFailure, Exception? fault)
     {
         Status = status;
-        DoneAdvancements = doneAdvancements;
+        AdvancedCount = advancedCount;
         TransientFailure = transientFailure;
+        Fault = fault;
     }
 
-    public static RunAdvancement Progressible(int doneAdvancements)
+    public static RunAdvancementResult Progressible(int advancedCount)
     {
-        return new RunAdvancement(RunAdvancementStatus.Progressible, doneAdvancements, null);
+        ArgumentOutOfRangeException.ThrowIfNegative(advancedCount);
+        return new RunAdvancementResult(RunAdvancementStatus.Progressible, advancedCount, null, null);
     }
 
-    public static RunAdvancement Waiting(int doneAdvancements)
+    public static RunAdvancementResult Waiting(int advancedCount)
     {
-        return new RunAdvancement(RunAdvancementStatus.Waiting, doneAdvancements, null);
+        ArgumentOutOfRangeException.ThrowIfNegative(advancedCount);
+        return new RunAdvancementResult(RunAdvancementStatus.Waiting, advancedCount, null, null);
     }
 
-    public static RunAdvancement Completed(int doneAdvancements)
+    public static RunAdvancementResult Completed(int advancedCount)
     {
-        return new RunAdvancement(RunAdvancementStatus.Completed, doneAdvancements, null);
+        ArgumentOutOfRangeException.ThrowIfNegative(advancedCount);
+        return new RunAdvancementResult(RunAdvancementStatus.Completed, advancedCount, null, null);
     }
 
-    public static RunAdvancement Failed(int doneAdvancements)
+    public static RunAdvancementResult TransientlyFailed(int advancedCount, string transientFailure)
     {
-        return new RunAdvancement(RunAdvancementStatus.Failed, doneAdvancements, null);
-    }
-
-    public static RunAdvancement TransientlyFailed(int doneAdvancements, string transientFailure)
-    {
+        ArgumentOutOfRangeException.ThrowIfNegative(advancedCount);
         ArgumentNullException.ThrowIfNull(transientFailure);
-        return new RunAdvancement(RunAdvancementStatus.TransientlyFailed, doneAdvancements, transientFailure);
+        return new RunAdvancementResult(RunAdvancementStatus.TransientlyFailed, advancedCount, transientFailure, null);
+    }
+
+    public static RunAdvancementResult Faulted(int advancedCount, Exception fault)
+    {
+        ArgumentOutOfRangeException.ThrowIfNegative(advancedCount);
+        ArgumentNullException.ThrowIfNull(fault);
+        return new RunAdvancementResult(RunAdvancementStatus.Faulted, advancedCount, null, fault);
+    }
+}
+
+/// <summary>
+/// Outcome classification of a <see cref="WorkflowRunExecutor.HandleNotifications"/> invocation.
+/// </summary>
+public enum RunNotificationHandlingStatus
+{
+    Succeeded,
+    Faulted
+}
+
+/// <summary>
+/// Represents the result of a <see cref="WorkflowRunExecutor.HandleNotifications"/> call.
+/// </summary>
+public readonly struct RunNotificationHandlingResult
+{
+    public readonly RunNotificationHandlingStatus Status;
+
+    public readonly Exception? Fault;
+
+    private RunNotificationHandlingResult(RunNotificationHandlingStatus status, Exception? fault)
+    {
+        Status = status;
+        Fault = fault;
+    }
+
+    public static RunNotificationHandlingResult Succeeded()
+    {
+        return new RunNotificationHandlingResult(RunNotificationHandlingStatus.Succeeded, null);
+    }
+
+    public static RunNotificationHandlingResult Faulted(Exception fault)
+    {
+        ArgumentNullException.ThrowIfNull(fault);
+        return new RunNotificationHandlingResult(RunNotificationHandlingStatus.Faulted, fault);
     }
 }

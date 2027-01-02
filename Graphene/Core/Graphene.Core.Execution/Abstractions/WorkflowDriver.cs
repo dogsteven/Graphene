@@ -1,46 +1,41 @@
 namespace Graphene.Core.Execution.Abstractions;
 
 /// <summary>
-/// Drives a single workflow coroutine from an external execution coordinator.
+/// Stateful, step-driven execution driver for a single workflow run.
 /// </summary>
 /// <remarks>
-/// Callers serialize all invocations on an instance except <see cref="Shutdown"/>,
-/// which is safe to invoke concurrently with shutdown signaling.
+/// <see cref="WorkflowRunExecutor"/> serializes all calls to <see cref="Advance"/>, <see cref="InvokeSignalHandler"/>, <see cref="EvaluateWaitCondition"/>, and <see cref="RetrieveResult"/>, and guarantees none of them are invoked concurrently with or after <see cref="Shutdown"/>.
+/// Even though access is serialized, implementers must ensure each call completes cleanly on its own without interfering with other calls.
+/// Operational methods may throw after <see cref="Shutdown"/>; this is harmless because the executor guarantees it cannot happen.
+/// Any exception thrown by <see cref="Advance"/>, <see cref="InvokeSignalHandler"/>, <see cref="EvaluateWaitCondition"/>, or <see cref="RetrieveResult"/>, or returning an invalid command or <see langword="null"/> run output, is treated by the executor as an internal technical failure and transitions the executor to <see cref="ExecutorPhase.Faulted"/>.
 /// </remarks>
 public interface IWorkflowDriver
 {
     /// <summary>
-    /// Resumes the main orchestration by supplying the previous command outcome
-    /// and advancing to the next command boundary or terminal state.
+    /// Advances workflow logic by supplying the previous command outcome and returns the next command or completion.
     /// </summary>
-    /// <param name="outcome">
-    /// The serialized outcome of the preceding command, or <see langword="null"/> on initial activation.
-    /// </param>
-    /// <remarks>
-    /// Implementations report workflow exceptions through
-    /// <see cref="WorkflowDriverAdvancement.Failed(Exception)"/> instead of throwing.
-    /// </remarks>
-    Task<WorkflowDriverAdvancement> Advance(byte[]? outcome);
+    /// <param name="outcome">The serialized outcome of the preceding command, or <see langword="null"/> on the initial step.</param>
+    Task<WorkflowDriverAdvancementResult> Advance(byte[]? outcome);
 
     /// <summary>
-    /// Invokes the registered handler for an external signal channel when present.
+    /// Invokes the signal handler for a channel when registered. Must be deterministic and externally side-effect-free; it may update internal run state (which can satisfy an active wait condition).
     /// </summary>
     /// <param name="channel">The target signal channel name.</param>
     /// <param name="payload">The serialized signal payload.</param>
     Task InvokeSignalHandler(string channel, byte[] payload);
 
     /// <summary>
-    /// Evaluates the active wait condition and returns <see langword="false"/> when not waiting.
+    /// Deterministically and without external side effects evaluates the active wait condition, returning <see langword="false"/> when not waiting.
     /// </summary>
     Task<bool> EvaluateWaitCondition();
 
     /// <summary>
-    /// Retrieves the serialized result produced by a completed workflow.
+    /// Retrieves the non-null serialized final output of a completed workflow run.
     /// </summary>
     Task<byte[]> RetrieveResult();
 
     /// <summary>
-    /// Stops the workflow driver and releases associated resources idempotently.
+    /// Stops the driver and releases associated resources idempotently (best-effort teardown).
     /// </summary>
     Task Shutdown();
 }
@@ -48,43 +43,33 @@ public interface IWorkflowDriver
 /// <summary>
 /// Represents the result of one <see cref="IWorkflowDriver.Advance"/> call.
 /// </summary>
-public readonly struct WorkflowDriverAdvancement
+public readonly struct WorkflowDriverAdvancementResult
 {
     public readonly AdvancementStatus Status;
 
     public readonly IDriverCommand? Command;
 
-    public readonly Exception? Failure;
-
-    private WorkflowDriverAdvancement(AdvancementStatus status, IDriverCommand? command, Exception? failure)
+    private WorkflowDriverAdvancementResult(AdvancementStatus status, IDriverCommand? command)
     {
         Status = status;
         Command = command;
-        Failure = failure;
     }
 
-    public static WorkflowDriverAdvancement Progressed(IDriverCommand command)
+    public static WorkflowDriverAdvancementResult Progressed(IDriverCommand command)
     {
         ArgumentNullException.ThrowIfNull(command);
-        return new WorkflowDriverAdvancement(AdvancementStatus.Progressed, command, null);
+        return new WorkflowDriverAdvancementResult(AdvancementStatus.Progressed, command);
     }
 
-    public static WorkflowDriverAdvancement Completed()
+    public static WorkflowDriverAdvancementResult Completed()
     {
-        return new WorkflowDriverAdvancement(AdvancementStatus.Completed, null, null);
-    }
-
-    public static WorkflowDriverAdvancement Failed(Exception failure)
-    {
-        ArgumentNullException.ThrowIfNull(failure);
-        return new WorkflowDriverAdvancement(AdvancementStatus.Failed, null, failure);
+        return new WorkflowDriverAdvancementResult(AdvancementStatus.Completed, null);
     }
 
     public enum AdvancementStatus
     {
         Progressed,
-        Completed,
-        Failed
+        Completed
     }
 }
 
