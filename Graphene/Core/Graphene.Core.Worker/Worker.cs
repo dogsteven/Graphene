@@ -121,13 +121,10 @@ public sealed class WorkflowWorker
 
             if (taskSlotInfo != null && taskSlotInfo.Version == version)
             {
-                if (taskSlotInfo.MaxAdvancements <= 0 || taskSlotInfo.DoneAdvancements < 0 || taskSlotInfo.DoneAdvancements >= taskSlotInfo.MaxAdvancements)
-                {
-                    throw new InvalidOperationException($"Run {runId} (version {version}) has invalid task slot bounds: MaxAdvancements={taskSlotInfo.MaxAdvancements}, DoneAdvancements={taskSlotInfo.DoneAdvancements}.");
-                }
+                var taskSlot = taskSlotInfo.TaskSlot;
+                ValidateTaskSlot(runId, version, taskSlot);
 
-                var remainingAdvancements = taskSlotInfo.MaxAdvancements - taskSlotInfo.DoneAdvancements;
-                var runState = await PrepareRunState(runId, version).ConfigureAwait(false);
+                var runState = await PrepareRunState(runId, version, taskSlotInfo).ConfigureAwait(false);
 
                 if (runState != null)
                 {
@@ -136,97 +133,168 @@ public sealed class WorkflowWorker
 
                     try
                     {
-                        var advancement = await runState.Executor.Advance(remainingAdvancements).ConfigureAwait(false);
+                        var shouldHandleNotifications = true;
+                        var shouldCommitNormal = true;
 
-                        if (advancement.Status == RunAdvancementStatus.TransientlyFailed)
+                        if (taskSlot.Stage == WorkflowRunTaskSlotStage.Advancement)
                         {
-                            // Skip notifications until the interrupted turn boundary finishes.
-                            var pendingExecutionEvents = runState.Executor.PendingExecutionEvents;
-                            var nextExecutionHistoryLength = runState.ExecutionHistoryLength + pendingExecutionEvents.Count;
+                            var maxAdvancements = taskSlot.MaxAdvancements!.Value;
+                            var previousAdvancedCount = taskSlot.AdvancedCount!.Value;
+                            var advancementResult = await runState.Executor.Advance(maxAdvancements - previousAdvancedCount).ConfigureAwait(false);
 
-                            var snapshot = new WorkflowRunSnapshot
+                            switch (advancementResult.Status)
                             {
-                                Version = version + 1,
-                                ParentRunId = runState.Executor.ParentRunId,
-                                BlueprintId = runState.BlueprintId,
-                                Input = runState.Input,
-                                ExecutionHistoryLength = nextExecutionHistoryLength,
-                                ExecutionProgress = new WorkflowRunExecutionProgress
+                                case RunAdvancementStatus.TransientlyFailed:
                                 {
-                                    IsWaiting = runState.Executor.IsWaiting,
-                                    ExecutionStatus = runState.Executor.Status,
-                                    InboxCursor = runState.Executor.InboxCursor,
-                                    Result = null,
-                                    FailureMessage = null
-                                },
-                                TaskSlot = new WorkflowRunTaskSlot
-                                {
-                                    MaxAdvancements = taskSlotInfo.MaxAdvancements,
-                                    // Snapshot carries the absolute DoneAdvancements for the task slot.
-                                    DoneAdvancements = taskSlotInfo.DoneAdvancements + advancement.DoneAdvancements
-                                },
-                                Suspension = new WorkflowRunSuspensionInfo
-                                {
-                                    TransientFailure = advancement.TransientFailure ?? "Environment invocation failed transiently."
-                                },
-                                Drift = null
-                            };
+                                    // Skip notifications until the interrupted turn boundary finishes.
+                                    var pendingExecutionEvents = runState.Executor.PendingExecutionEvents;
+                                    var nextExecutionHistoryLength = runState.ExecutionHistoryLength + pendingExecutionEvents.Count;
 
-                            if (await _runStore.Commit(runId, version, taskSlotInfo.ConcurrencyToken, snapshot, pendingExecutionEvents, _shutdownToken).ConfigureAwait(false))
-                            {
-                                isCommitted = true;
+                                    var snapshot = CreateSnapshot(
+                                        version + 1,
+                                        runState.Executor.ParentRunId,
+                                        runState.BlueprintId,
+                                        runState.Input,
+                                        nextExecutionHistoryLength,
+                                        CreateExecutionProgress(runState.Executor, null),
+                                        new WorkflowRunTaskSlot
+                                        {
+                                            Stage = WorkflowRunTaskSlotStage.Advancement,
+                                            MaxAdvancements = maxAdvancements,
+                                            AdvancedCount = previousAdvancedCount + advancementResult.AdvancedCount
+                                        },
+                                        CreateTransientFailureSuspensionInfo(advancementResult.TransientFailure ?? "Environment invocation failed transiently."),
+                                        null);
 
-                                if (!_shutdownToken.IsCancellationRequested)
-                                {
-                                    runState.Executor.ClearPendingExecutionEvents();
-                                    runState.Version++;
-                                    runState.ExecutionHistoryLength = nextExecutionHistoryLength;
-                                    shouldEvict = false;
+                                    if (await _runStore.Commit(runId, version, taskSlotInfo.ConcurrencyToken, snapshot, pendingExecutionEvents, _shutdownToken).ConfigureAwait(false))
+                                    {
+                                        isCommitted = true;
+
+                                        if (!_shutdownToken.IsCancellationRequested)
+                                        {
+                                            runState.Executor.ClearPendingExecutionEvents();
+                                            ++runState.Version;
+                                            runState.ExecutionHistoryLength = nextExecutionHistoryLength;
+                                            shouldEvict = false;
+                                        }
+                                    }
+
+                                    shouldHandleNotifications = false;
+                                    shouldCommitNormal = false;
+                                    break;
                                 }
+
+                                case RunAdvancementStatus.Faulted:
+                                {
+                                    var pendingExecutionEvents = runState.Executor.PendingExecutionEvents;
+                                    var nextExecutionHistoryLength = runState.ExecutionHistoryLength + pendingExecutionEvents.Count;
+
+                                    var snapshot = CreateSnapshot(
+                                        version + 1,
+                                        runState.Executor.ParentRunId,
+                                        runState.BlueprintId,
+                                        runState.Input,
+                                        nextExecutionHistoryLength,
+                                        CreateExecutionProgress(runState.Executor, null),
+                                        new WorkflowRunTaskSlot
+                                        {
+                                            Stage = WorkflowRunTaskSlotStage.Advancement,
+                                            MaxAdvancements = maxAdvancements,
+                                            AdvancedCount = previousAdvancedCount + advancementResult.AdvancedCount
+                                        },
+                                        CreateFaultSuspensionInfo(WorkflowRunFaultStage.Advancement, runState.Executor, advancementResult.Fault!),
+                                        null);
+
+                                    if (await _runStore.Commit(runId, version, taskSlotInfo.ConcurrencyToken, snapshot, pendingExecutionEvents, _shutdownToken).ConfigureAwait(false))
+                                    {
+                                        isCommitted = true;
+                                    }
+
+                                    shouldHandleNotifications = false;
+                                    shouldCommitNormal = false;
+                                    break;
+                                }
+
+                                case RunAdvancementStatus.Completed:
+                                    shouldHandleNotifications = false;
+                                    break;
+
+                                case RunAdvancementStatus.Progressible:
+                                case RunAdvancementStatus.Waiting:
+                                    break;
+
+                                default:
+                                    throw new InvalidOperationException($"Run {runId} (version {version}) returned unsupported advancement status: {advancementResult.Status}.");
                             }
                         }
-                        else
-                        {
-                            if (advancement.Status != RunAdvancementStatus.Completed && advancement.Status != RunAdvancementStatus.Failed)
-                            {
-                                var notifications = await _inboxStore.RetrieveNotifications(runId, runState.Executor.InboxCursor, NotificationBatchSize, _shutdownToken).ConfigureAwait(false);
-                                await runState.Executor.HandleNotifications(notifications).ConfigureAwait(false);
-                            }
 
-                            byte[]? result = null;
-                            string? failureMessage = null;
+                        if (shouldHandleNotifications && runState.Executor.Status == RunExecutionStatus.Running)
+                        {
+                            var notifications = await _inboxStore.RetrieveNotifications(runId, runState.Executor.InboxCursor, NotificationBatchSize, _shutdownToken).ConfigureAwait(false);
+                            var notificationHandlingResult = await runState.Executor.HandleNotifications(notifications).ConfigureAwait(false);
+
+                            switch (notificationHandlingResult.Status)
+                            {
+                                case RunNotificationHandlingStatus.Succeeded:
+                                    break;
+
+                                case RunNotificationHandlingStatus.Faulted:
+                                {
+                                    var pendingExecutionEvents = runState.Executor.PendingExecutionEvents;
+                                    var nextExecutionHistoryLength = runState.ExecutionHistoryLength + pendingExecutionEvents.Count;
+
+                                    var snapshot = CreateSnapshot(
+                                        version + 1,
+                                        runState.Executor.ParentRunId,
+                                        runState.BlueprintId,
+                                        runState.Input,
+                                        nextExecutionHistoryLength,
+                                        CreateExecutionProgress(runState.Executor, null),
+                                        new WorkflowRunTaskSlot
+                                        {
+                                            Stage = WorkflowRunTaskSlotStage.NotificationHandling,
+                                            MaxAdvancements = null,
+                                            AdvancedCount = null
+                                        },
+                                        CreateFaultSuspensionInfo(WorkflowRunFaultStage.NotificationHandling, runState.Executor, notificationHandlingResult.Fault!),
+                                        null);
+
+                                    if (await _runStore.Commit(runId, version, taskSlotInfo.ConcurrencyToken, snapshot, pendingExecutionEvents, _shutdownToken).ConfigureAwait(false))
+                                    {
+                                        isCommitted = true;
+                                    }
+
+                                    shouldCommitNormal = false;
+                                    break;
+                                }
+
+                                default:
+                                    throw new InvalidOperationException($"Run {runId} (version {version}) returned unsupported notification handling status: {notificationHandlingResult.Status}.");
+                            }
+                        }
+
+                        if (shouldCommitNormal)
+                        {
+                            byte[]? runResult = null;
 
                             if (runState.Executor.Status == RunExecutionStatus.Completed)
                             {
-                                result = runState.Executor.Result ?? throw new InvalidOperationException($"Run {runId} (version {version}) completed without a result.");
-                            }
-                            else if (runState.Executor.Status == RunExecutionStatus.Failed)
-                            {
-                                failureMessage = runState.Executor.FailureMessage ?? throw new InvalidOperationException($"Run {runId} (version {version}) failed without a failure message.");
+                                runResult = runState.Executor.Result ?? throw new InvalidOperationException($"Run {runId} (version {version}) completed without a result.");
                             }
 
                             var pendingExecutionEvents = runState.Executor.PendingExecutionEvents;
                             var nextExecutionHistoryLength = runState.ExecutionHistoryLength + pendingExecutionEvents.Count;
 
-                            var snapshot = new WorkflowRunSnapshot
-                            {
-                                Version = version + 1,
-                                ParentRunId = runState.Executor.ParentRunId,
-                                BlueprintId = runState.BlueprintId,
-                                Input = runState.Input,
-                                ExecutionHistoryLength = nextExecutionHistoryLength,
-                                ExecutionProgress = new WorkflowRunExecutionProgress
-                                {
-                                    IsWaiting = runState.Executor.IsWaiting,
-                                    ExecutionStatus = runState.Executor.Status,
-                                    InboxCursor = runState.Executor.InboxCursor,
-                                    Result = result,
-                                    FailureMessage = failureMessage
-                                },
-                                TaskSlot = null,
-                                Suspension = null,
-                                Drift = null
-                            };
+                            var snapshot = CreateSnapshot(
+                                version + 1,
+                                runState.Executor.ParentRunId,
+                                runState.BlueprintId,
+                                runState.Input,
+                                nextExecutionHistoryLength,
+                                CreateExecutionProgress(runState.Executor, runResult),
+                                null,
+                                null,
+                                null);
 
                             if (await _runStore.Commit(runId, version, taskSlotInfo.ConcurrencyToken, snapshot, pendingExecutionEvents, _shutdownToken).ConfigureAwait(false))
                             {
@@ -235,7 +303,7 @@ public sealed class WorkflowWorker
                                 if (runState.Executor.Status == RunExecutionStatus.Running && !_shutdownToken.IsCancellationRequested)
                                 {
                                     runState.Executor.ClearPendingExecutionEvents();
-                                    runState.Version++;
+                                    ++runState.Version;
                                     runState.ExecutionHistoryLength = nextExecutionHistoryLength;
                                     shouldEvict = false;
                                 }
@@ -296,7 +364,7 @@ public sealed class WorkflowWorker
         await distributorTask.Acknowledge().ConfigureAwait(false);
     }
 
-    private async Task<WorkflowRunState?> PrepareRunState(Guid runId, int version)
+    private async Task<WorkflowRunState?> PrepareRunState(Guid runId, int version, WorkflowRunTaskSlotInfo taskSlotInfo)
     {
         var runState = _runStateCache.Read(runId);
 
@@ -321,6 +389,11 @@ public sealed class WorkflowWorker
         if (executionInfo.ExecutionHistoryLength < 0)
         {
             throw new InvalidOperationException($"Run {runId} (version {version}) reported negative execution history length: {executionInfo.ExecutionHistoryLength}.");
+        }
+
+        if (executionInfo.ExecutionProgress is null)
+        {
+            throw new InvalidOperationException($"Run {runId} (version {version}) reported null execution progress.");
         }
 
         var driver = await _driverFactory.Create(executionInfo.BlueprintId, executionInfo.Input, _shutdownToken).ConfigureAwait(false);
@@ -354,32 +427,54 @@ public sealed class WorkflowWorker
                     return null;
                 }
 
-                try
-                {
-                    await executor.ReplaySegment(executionEventSegment).ConfigureAwait(false);
-                    executionHistoryLength += executionEventSegment.Length;
-                }
-                catch (ExecutionDriftException drifted)
-                {
-                    var snapshot = new WorkflowRunSnapshot
-                    {
-                        Version = version + 1,
-                        ParentRunId = executionInfo.ParentRunId,
-                        BlueprintId = executionInfo.BlueprintId,
-                        Input = executionInfo.Input,
-                        ExecutionHistoryLength = executionInfo.ExecutionHistoryLength,
-                        ExecutionProgress = null,
-                        TaskSlot = null,
-                        Suspension = null,
-                        Drift = new WorkflowRunDriftInfo
-                        {
-                            Progression = drifted.Progression,
-                            Message = drifted.Message
-                        }
-                    };
+                var replayResult = await executor.ReplaySegment(executionEventSegment).ConfigureAwait(false);
 
-                    await _runStore.Commit(runId, version, executionInfo.ConcurrencyToken, snapshot, [], _shutdownToken).ConfigureAwait(false);
-                    return null;
+                switch (replayResult.Status)
+                {
+                    case RunReplayStatus.Succeeded:
+                        executionHistoryLength += executionEventSegment.Length;
+                        break;
+
+                    case RunReplayStatus.Drifted:
+                    {
+                        var snapshot = CreateSnapshot(
+                            version + 1,
+                            executionInfo.ParentRunId,
+                            executionInfo.BlueprintId,
+                            executionInfo.Input,
+                            executionInfo.ExecutionHistoryLength,
+                            null,
+                            null,
+                            null,
+                            new WorkflowRunDriftInfo
+                            {
+                                Progression = executor.Progression,
+                                Message = replayResult.DriftReason!
+                            });
+
+                        await _runStore.Commit(runId, version, executionInfo.ConcurrencyToken, snapshot, [], _shutdownToken).ConfigureAwait(false);
+                        return null;
+                    }
+
+                    case RunReplayStatus.Faulted:
+                    {
+                        var snapshot = CreateSnapshot(
+                            version + 1,
+                            executionInfo.ParentRunId,
+                            executionInfo.BlueprintId,
+                            executionInfo.Input,
+                            executionInfo.ExecutionHistoryLength,
+                            executionInfo.ExecutionProgress,
+                            taskSlotInfo.TaskSlot,
+                            CreateFaultSuspensionInfo(WorkflowRunFaultStage.Replay, executor, replayResult.Fault!),
+                            null);
+
+                        await _runStore.Commit(runId, version, executionInfo.ConcurrencyToken, snapshot, [], _shutdownToken).ConfigureAwait(false);
+                        return null;
+                    }
+
+                    default:
+                        throw new InvalidOperationException($"Run {runId} (version {version}) returned unsupported replay status: {replayResult.Status}.");
                 }
             }
 
@@ -413,6 +508,94 @@ public sealed class WorkflowWorker
                 await SafeShutdown(executor).ConfigureAwait(false);
             }
         }
+    }
+
+    private static void ValidateTaskSlot(Guid runId, int version, WorkflowRunTaskSlot taskSlot)
+    {
+        if (taskSlot is null)
+        {
+            throw new InvalidOperationException($"Run {runId} (version {version}) has a null task slot.");
+        }
+
+        switch (taskSlot.Stage)
+        {
+            case WorkflowRunTaskSlotStage.Advancement:
+                if (taskSlot.MaxAdvancements is not > 0 || taskSlot.AdvancedCount is not >= 0 || taskSlot.AdvancedCount.Value >= taskSlot.MaxAdvancements.Value)
+                {
+                    throw new InvalidOperationException($"Run {runId} (version {version}) has invalid task slot bounds: MaxAdvancements={taskSlot.MaxAdvancements}, AdvancedCount={taskSlot.AdvancedCount}.");
+                }
+
+                break;
+
+            case WorkflowRunTaskSlotStage.NotificationHandling:
+                break;
+
+            default:
+                throw new InvalidOperationException($"Run {runId} (version {version}) has unsupported task slot stage: {taskSlot.Stage}.");
+        }
+    }
+
+    private static WorkflowRunExecutionProgress CreateExecutionProgress(WorkflowRunExecutor executor, byte[]? runResult)
+    {
+        return new WorkflowRunExecutionProgress
+        {
+            IsWaiting = executor.IsWaiting,
+            ExecutionStatus = executor.Status,
+            InboxCursor = executor.InboxCursor,
+            Result = runResult
+        };
+    }
+
+    private static WorkflowRunSnapshot CreateSnapshot(
+        int version,
+        Guid? parentRunId,
+        Guid blueprintId,
+        byte[] input,
+        int executionHistoryLength,
+        WorkflowRunExecutionProgress? executionProgress,
+        WorkflowRunTaskSlot? taskSlot,
+        WorkflowRunSuspensionInfo? suspension,
+        WorkflowRunDriftInfo? drift)
+    {
+        return new WorkflowRunSnapshot
+        {
+            Version = version,
+            ParentRunId = parentRunId,
+            BlueprintId = blueprintId,
+            Input = input,
+            ExecutionHistoryLength = executionHistoryLength,
+            ExecutionProgress = executionProgress,
+            TaskSlot = taskSlot,
+            Suspension = suspension,
+            Drift = drift
+        };
+    }
+
+    private static WorkflowRunSuspensionInfo CreateTransientFailureSuspensionInfo(string transientFailure)
+    {
+        return new WorkflowRunSuspensionInfo
+        {
+            Reason = WorkflowRunSuspensionReason.TransientFailure,
+            TransientFailure = transientFailure,
+            Fault = null
+        };
+    }
+
+    private static WorkflowRunSuspensionInfo CreateFaultSuspensionInfo(WorkflowRunFaultStage stage, WorkflowRunExecutor executor, Exception fault)
+    {
+        return new WorkflowRunSuspensionInfo
+        {
+            Reason = WorkflowRunSuspensionReason.Fault,
+            TransientFailure = null,
+            Fault = new WorkflowRunFaultInfo
+            {
+                Stage = stage,
+                Progression = executor.Progression,
+                InboxCursor = executor.InboxCursor,
+                Message = fault.Message,
+                ExceptionDetails = fault.ToString()
+            }
+        };
     }
 
     private bool TryEnterHandle()

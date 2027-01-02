@@ -32,6 +32,8 @@ public sealed class WorkflowRunExecutionInfo
     public required byte[] Input { get; set; }
 
     public required int ExecutionHistoryLength { get; set; }
+
+    public required WorkflowRunExecutionProgress ExecutionProgress { get; set; }
 }
 
 public sealed class WorkflowRunTaskSlotInfo
@@ -40,9 +42,7 @@ public sealed class WorkflowRunTaskSlotInfo
 
     public string? ConcurrencyToken { get; set; }
 
-    public required int MaxAdvancements { get; set; }
-
-    public required int DoneAdvancements { get; set; }
+    public required WorkflowRunTaskSlot TaskSlot { get; set; }
 }
 
 public sealed class WorkflowRunSnapshot
@@ -75,23 +75,59 @@ public sealed class WorkflowRunExecutionProgress
     public required int InboxCursor { get; set; }
 
     public required byte[]? Result { get; set; }
+}
 
-    public required string? FailureMessage { get; set; }
+public enum WorkflowRunTaskSlotStage
+{
+    Advancement,
+    NotificationHandling
 }
 
 public sealed class WorkflowRunTaskSlot
 {
-    public required int MaxAdvancements { get; set; }
+    public required WorkflowRunTaskSlotStage Stage { get; set; }
+
+    public int? MaxAdvancements { get; set; }
 
     /// <summary>
     /// Total advancements completed so far for this task slot. Stores must persist this absolute value as given rather than incrementing any prior value.
     /// </summary>
-    public required int DoneAdvancements { get; set; }
+    public int? AdvancedCount { get; set; }
+}
+
+public enum WorkflowRunSuspensionReason
+{
+    TransientFailure,
+    Fault
+}
+
+public enum WorkflowRunFaultStage
+{
+    Replay,
+    Advancement,
+    NotificationHandling
 }
 
 public sealed class WorkflowRunSuspensionInfo
 {
-    public required string TransientFailure { get; set; }
+    public required WorkflowRunSuspensionReason Reason { get; set; }
+
+    public string? TransientFailure { get; set; }
+
+    public WorkflowRunFaultInfo? Fault { get; set; }
+}
+
+public sealed class WorkflowRunFaultInfo
+{
+    public required WorkflowRunFaultStage Stage { get; set; }
+
+    public required int Progression { get; set; }
+
+    public required int InboxCursor { get; set; }
+
+    public required string Message { get; set; }
+
+    public required string ExceptionDetails { get; set; }
 }
 
 public sealed class WorkflowRunDriftInfo
